@@ -11,9 +11,12 @@
       "uninstallable": true,
       "build": {
         "python": "scripts/build_app.py",
-        "args": ["{id}"],
-        "sdk": "oap-sdk",
-        "output": "dist/{id}@{version}.tgz"
+        "args": ["--omit-sdk", "{id}"],
+        "output": "dist/{id}@{version}.tgz",
+        "shared": [
+          "vendor/mgu-kit",
+          "LICENSE"
+        ]
       }
     }
   ]

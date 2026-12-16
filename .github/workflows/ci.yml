@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with mgu-kit submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build, test, and check Node 8.16.2 (ES2017) syntax
+        run: |
+          npm run build
+          npm test
+          node vendor/mgu-kit/tools/check_es2017.js apps/dashcam_sender/*.js dist/dashcam_sender/source/javascript/kit/*.js
