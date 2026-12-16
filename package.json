@@ -1,0 +1,12 @@
+{
+  "name": "idrive7-dashcam-sender",
+  "version": "0.1.0",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "gen:icons": "node scripts/gen_icon.js",
+    "build": "python3 scripts/build_app.py --omit-sdk dashcam_sender",
+    "build:stub": "python3 scripts/build_app.py --stub-sdk dashcam_sender",
+    "test": "node test/run_tests.js"
+  }
+}

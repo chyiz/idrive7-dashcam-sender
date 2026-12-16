@@ -1,0 +1,192 @@
+{
+  "id": "dashcam_sender",
+  "title": "Dashcam Sender",
+  "description": "Play BMW Drive Recorder videos on iDrive, convert to phone-ready MP4, send wirelessly via LocalSend, and manage saved clips.",
+  "version": "0.1.0",
+  "startType": "manually",
+  "license": "GPL-3.0-only",
+  "vendor": "chyiz",
+  "loggingId": "OA7D",
+  "iconGlyph": "DR",
+  "mguHmi": ["ID7"],
+  "startUpGroups": [929],
+  "signals": {
+    "de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer": {
+      "_optional": "Hardware video playback on the iDrive screen",
+      "_instances": "VideoWidgetFrontInterruptExclusive",
+      "playerState": "rs",
+      "currentItemTime": "rs",
+      "_methods": ["playFile", "sendButtonEvent", "setTime", "setPlaybackSpeed"],
+      "_broadcasts": ["playbackErrorEvent"]
+    },
+    "org.genivi.am.commandinterface.CommandControl": {
+      "_optional": "Audio and video playback focus routing",
+      "_instances": "1",
+      "listOfMainConnections": "s",
+      "_methods": ["connect", "disconnect", "setMainSinkSoundProperty"],
+      "_broadcasts": ["sourceAvailabilityChanged", "sinkAvailabilityChanged", "sinkNotification"]
+    },
+    "de.bmw.infrastructure.VehicleCondition": {
+      "_optional": "Stop active playback and transfers when the car turns off",
+      "VehicleCondition": "s"
+    }
+  },
+  "screens": [
+    {
+      "name": "MAIN",
+      "kind": "listWithPreview",
+      "title": "Dashcam Sender",
+      "previewName": "REC_PREVIEW",
+      "items": [
+        ["header", "LIST_SUMMARY", "Drive Recorder"],
+        ["text", "LIST_EMPTY", "No recordings found.", {"2": 0}],
+        ["tworow", "REC_0", "", {"2": 0, "preview": true}],
+        ["tworow", "REC_1", "", {"2": 0, "preview": true}],
+        ["tworow", "REC_2", "", {"2": 0, "preview": true}],
+        ["tworow", "REC_3", "", {"2": 0, "preview": true}],
+        ["tworow", "REC_4", "", {"2": 0, "preview": true}],
+        ["tworow", "REC_5", "", {"2": 0, "preview": true}],
+        ["tworow", "REC_6", "", {"2": 0, "preview": true}],
+        ["tworow", "REC_7", "", {"2": 0, "preview": true}],
+        ["tworow", "REC_8", "", {"2": 0, "preview": true}],
+        ["tworow", "REC_9", "", {"2": 0, "preview": true}],
+        ["button", "BTN_PREV_PAGE", "Previous Page", {"2": 0}],
+        ["button", "BTN_NEXT_PAGE", "Next Page", {"2": 0}],
+        ["separator", "MAIN_SEP", ""],
+        ["button", "BTN_REFRESH", "Refresh Recordings"],
+        ["tworow", "BTN_SETTINGS", "Settings"]
+      ]
+    },
+    {
+      "name": "CLIP_DETAIL",
+      "kind": "listWithPreview",
+      "title": "Recording",
+      "parentState": "MAIN",
+      "previewName": "DET_PREVIEW",
+      "items": [
+        ["header", "DET_HEADER", "Recording"],
+        ["text3", "DET_META", ""],
+        ["tworow", "BTN_DET_PLAY", "Play Video", {"preview": true}],
+        ["tworow", "BTN_DET_SEND", "Send to Phone", {"preview": true}],
+        ["tworow", "BTN_DET_CAM", "Camera View", {"2": 0, "preview": true}],
+        ["tworow", "BTN_DET_DELETE", "Delete Recording", {"preview": true}]
+      ]
+    },
+    {
+      "name": "PLAYBACK",
+      "kind": "videoPlayer",
+      "title": "Playback",
+      "parentState": "CLIP_DETAIL",
+      "toolbar": "PLAYBACK_TOOLBAR",
+      "videoName": "PLAYBACK_VIDEO",
+      "progressName": "PLAYBACK_PROGRESS",
+      "speedlockName": "PLAYBACK_SPEEDLOCK",
+      "speedlockText": "Video playback is available while parked."
+    },
+    {
+      "name": "PLAYBACK_TOOLBAR",
+      "kind": "toolBar",
+      "parentState": "PLAYBACK",
+      "toolbarItems": [
+        { "name": "TB_PLAY_PAUSE", "type": "toolBarButton", "label": "Pause", "icon": "gid://GID_RHMI_VIDEORECORDER_PLAYBACK_CB_PAUSE", "visible": 1, "enabled": 1 },
+        { "name": "TB_PREV", "type": "toolBarButton", "label": "Previous", "icon": "gid://GID_RHMI_VIDEORECORDER_PLAYBACK_CB_BACK", "visible": 1, "enabled": 1 },
+        { "name": "TB_NEXT", "type": "toolBarButton", "label": "Next", "icon": "gid://GID_RHMI_VIDEORECORDER_PLAYBACK_CB_NEXT", "visible": 1, "enabled": 1 },
+        { "name": "TB_SEND", "type": "toolBarButton", "label": "Send", "icon": "tb_send.png", "visible": 1, "enabled": 1 },
+        { "name": "TB_DELETE", "type": "toolBarButton", "label": "Delete", "icon": "tb_delete.png", "visible": 1, "enabled": 1 }
+      ]
+    },
+    {
+      "name": "SEND_SCREEN",
+      "kind": "menu",
+      "title": "Send to Phone",
+      "parentState": "CLIP_DETAIL",
+      "items": [
+        ["header", "SND_CLIP_HDR", "Send Recording"],
+        ["tworow", "BTN_SND_FORMAT", "Video Format"],
+        ["text3", "SND_STATUS", "Checking wireless sharing..."],
+        ["button", "BTN_SND_CANCEL", "Cancel", {"2": 0}],
+        ["separator", "SND_SEP", ""],
+        ["header", "SND_DEV_HDR", "Nearby Devices"],
+        ["text", "SND_PEER_EMPTY", "Searching for nearby devices..."],
+        ["tworow", "SND_PEER_0", "", {"2": 0}],
+        ["tworow", "SND_PEER_1", "", {"2": 0}],
+        ["tworow", "SND_PEER_2", "", {"2": 0}],
+        ["tworow", "SND_PEER_3", "", {"2": 0}],
+        ["tworow", "SND_PEER_4", "", {"2": 0}],
+        ["button", "BTN_SND_REFRESH", "Refresh Nearby Devices"]
+      ]
+    },
+    {
+      "name": "SETTINGS",
+      "kind": "menu",
+      "title": "Settings",
+      "parentState": "MAIN",
+      "items": [
+        ["header", "SET_HDR", "Settings"],
+        ["tworow", "SET_REMUX", "Convert to MP4"],
+        ["tworow", "SET_SOURCE", "Recording Source", {"2": 0}],
+        ["tworow", "SET_STORAGE", "Storage"],
+        ["tworow", "SET_DELETE_ALL", "Delete All Recordings"],
+        ["tworow", "SET_ABOUT", "About"]
+      ]
+    },
+    {
+      "name": "ABOUT",
+      "kind": "menu",
+      "title": "About",
+      "parentState": "SETTINGS",
+      "items": [
+        ["scroll", "ABT_BODY", "Dashcam Sender"]
+      ]
+    },
+    {
+      "name": "DELETE_POPUP",
+      "kind": "popUp",
+      "widget": "LT_State_PopupSmall",
+      "items": [
+        ["text", "DEL_POP_TITLE", "Delete Recording?"],
+        ["text3", "DEL_POP_BODY", ""],
+        ["popupbutton", "BTN_DEL_CONFIRM", "Delete"],
+        ["popupbutton", "BTN_DEL_CANCEL", "Cancel"]
+      ]
+    },
+    {
+      "name": "DELETE_ALL_POPUP",
+      "kind": "popUp",
+      "widget": "LT_State_PopupSmall",
+      "items": [
+        ["text", "DELALL_POP_TITLE", "Delete All Recordings?"],
+        ["text3", "DELALL_POP_BODY", ""],
+        ["popupbutton", "BTN_DELALL_CONFIRM", "Delete All"],
+        ["popupbutton", "BTN_DELALL_CANCEL", "Cancel"]
+      ]
+    },
+    {
+      "name": "SEND_DONE_POPUP",
+      "kind": "popUp",
+      "widget": "LT_State_PopupSmall",
+      "touchClosable": true,
+      "items": [
+        ["text", "DONE_POP_TITLE", "Video Sent"],
+        ["text3", "DONE_POP_BODY", ""],
+        ["popupbutton", "BTN_DONE_KEEP", "Keep on Car"],
+        ["popupbutton", "BTN_DONE_DELETE", "Delete from Car"]
+      ]
+    },
+    {
+      "name": "STATUS_POPUP",
+      "kind": "popUp",
+      "widget": "LT_State_PopupSmall",
+      "touchClosable": true,
+      "items": [
+        ["text", "ST_POP_TITLE", "Notice"],
+        ["text3", "ST_POP_BODY", ""],
+        ["popupbutton", "BTN_ST_POP_OK", "OK"]
+      ]
+    }
+  ],
+  "settings": [
+    { "key": "remuxMp4", "label": "Convert to MP4", "type": "bool", "default": true, "hidden": true },
+    { "key": "includeKept", "label": "Include Kept Clips", "type": "bool", "default": false, "hidden": true }
+  ]
+}

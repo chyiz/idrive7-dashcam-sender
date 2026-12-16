@@ -1,0 +1,716 @@
+'use strict';
+/**
+ * run_tests.js - Automated test suite for Dashcam Sender (Node 8+ compatible).
+ *
+ * Covers:
+ *   1. Drive Recorder clip scanning, counter (N / 10), metadata privacy, and safe deletion.
+ *   2. Streaming low-memory MPEG-TS -> faststart MP4 remuxer & raw TS copy + cancellation.
+ *   3. Native BMW video player (MediaPlayer + CommandControl + PAUSE->STOP workaround).
+ *   4. End-to-end RHMI UI controller flows (browse, thumbnail preview, playback, send, delete).
+ *   5. Built MGU Store .tgz package verification (startUpGroups, icons, RHMI XML, no oap-sdk).
+ */
+var assert = require('assert');
+var fs = require('fs');
+var os = require('os');
+var path = require('path');
+var cp = require('child_process');
+var EventEmitter = require('events');
+
+var APP_DIR = path.resolve(__dirname, '..', 'apps', 'dashcam_sender');
+var recordings = require(path.join(APP_DIR, 'recordings'));
+var tsRemux = require(path.join(APP_DIR, 'ts_remux'));
+var playerMod = require(path.join(APP_DIR, 'player'));
+var uiMod = require(path.join(APP_DIR, 'ui_controller'));
+
+var passed = 0;
+var failed = 0;
+var queue = [];
+
+function test(name, fn) {
+    queue.push({ name: name, fn: fn });
+}
+
+function makeTempDir(prefix) {
+    return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function rmrf(p) {
+    if (!fs.existsSync(p)) return;
+    var st = fs.lstatSync(p);
+    if (st.isDirectory()) {
+        fs.readdirSync(p).forEach(function (f) { rmrf(path.join(p, f)); });
+        fs.rmdirSync(p);
+    } else {
+        fs.unlinkSync(p);
+    }
+}
+
+/* ---------------- Synthetic valid H.264 MPEG-TS builder ---------------- */
+
+function writePtsBytes(buf, off, marker, val) {
+    buf[off] = (marker << 4) | (((val / 536870912) & 0x07) << 1) | 1;
+    var mid = Math.floor(val / 32768) & 0x7fff;
+    buf[off + 1] = (mid >> 7) & 0xff;
+    buf[off + 2] = ((mid & 0x7f) << 1) | 1;
+    var lo = val & 0x7fff;
+    buf[off + 3] = (lo >> 7) & 0xff;
+    buf[off + 4] = ((lo & 0x7f) << 1) | 1;
+}
+
+function makeTsPacket(pid, pusi, cc, payload) {
+    var pkt = Buffer.alloc(188, 0xff);
+    pkt[0] = 0x47;
+    pkt[1] = (pusi ? 0x40 : 0x00) | ((pid >> 8) & 0x1f);
+    pkt[2] = pid & 0xff;
+    var maxPayload = 184;
+    if (payload.length < maxPayload) {
+        var stuff = maxPayload - payload.length;
+        pkt[3] = 0x30 | (cc & 0x0f);
+        pkt[4] = stuff - 1;
+        if (stuff > 1) pkt[5] = 0x00;
+        payload.copy(pkt, 4 + stuff);
+    } else {
+        pkt[3] = 0x10 | (cc & 0x0f);
+        payload.copy(pkt, 4, 0, maxPayload);
+    }
+    return pkt;
+}
+
+function buildSyntheticH264Ts(opts) {
+    opts = opts || {};
+    var packets = [];
+    // PAT (PID 0) -> PMT PID 0x100
+    var pat = Buffer.from([
+        0x00,                   // pointer_field
+        0x00, 0xb0, 0x0d,       // table_id=0, section_length=13
+        0x00, 0x01, 0xc1, 0x00, 0x00,
+        0x00, 0x01, 0xe1, 0x00, // program 1 -> PMT 0x100
+        0x00, 0x00, 0x00, 0x00  // CRC placeholder
+    ]);
+    packets.push(makeTsPacket(0x0000, true, 0, pat));
+
+    // PMT (PID 0x100) -> H.264 (0x1b) on PID 0x101
+    var pmt = Buffer.from([
+        0x00,                   // pointer_field
+        0x02, 0xb0, 0x12,       // table_id=2, section_length=18
+        0x00, 0x01, 0xc1, 0x00, 0x00,
+        0xe1, 0x01,             // PCR PID 0x101
+        0xf0, 0x00,             // program_info_length = 0
+        0x1b, 0xe1, 0x01, 0xf0, 0x00, // H.264 stream on PID 0x101
+        0x00, 0x00, 0x00, 0x00  // CRC placeholder
+    ]);
+    packets.push(makeTsPacket(0x0100, true, 0, pmt));
+
+    // Real Baseline 1280x720 SPS & PPS bytes
+    var sps = Buffer.from([0x67, 0x42, 0xc0, 0x1f, 0xd9, 0x00, 0x50, 0x05, 0xbb, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0x20, 0xf1, 0x83, 0x19, 0x60]);
+    var pps = Buffer.from([0x68, 0xce, 0x3c, 0x80]);
+    var sc4 = Buffer.from([0x00, 0x00, 0x00, 0x01]);
+    var aud = Buffer.from([0x09, 0xf0]);
+    var idr = Buffer.alloc(420, 0xaa);
+    idr[0] = 0x65; // IDR slice
+    var pSlice = Buffer.alloc(210, 0xbb);
+    pSlice[0] = 0x41; // non-IDR slice
+
+    var frames = [
+        // Leading non-IDR frame BEFORE SPS/PPS/IDR -> should be trimmed cleanly
+        { pts: 90000, dts: 90000, data: Buffer.concat([sc4, pSlice]) },
+        // Frame 0: AUD + SPS + PPS + IDR
+        { pts: 96000, dts: 96000, data: Buffer.concat([sc4, aud, sc4, sps, sc4, pps, sc4, idr]) },
+        // Frame 1: P-frame (with PTS > DTS if reordered)
+        { pts: opts.bFrames ? 108000 : 102000, dts: 102000, data: Buffer.concat([sc4, pSlice]) },
+        // Frame 2: P-frame
+        { pts: 108000, dts: 108000, data: Buffer.concat([sc4, pSlice]) }
+    ];
+
+    var cc = 0;
+    for (var i = 0; i < frames.length; i++) {
+        var fr = frames[i];
+        var pesHdr = Buffer.alloc(19);
+        pesHdr[0] = 0x00; pesHdr[1] = 0x00; pesHdr[2] = 0x01; pesHdr[3] = 0xe0;
+        pesHdr[4] = 0x00; pesHdr[5] = 0x00;
+        pesHdr[6] = 0x80;
+        pesHdr[7] = 0xc0; // PTS + DTS present
+        pesHdr[8] = 10;
+        writePtsBytes(pesHdr, 9, 0x03, fr.pts);
+        writePtsBytes(pesHdr, 14, 0x01, fr.dts);
+
+        var pes = Buffer.concat([pesHdr, fr.data]);
+        var off = 0;
+        var first = true;
+        while (off < pes.length) {
+            var chunk = pes.slice(off, Math.min(pes.length, off + 184));
+            packets.push(makeTsPacket(0x0101, first, cc++, chunk));
+            first = false;
+            off += chunk.length;
+        }
+    }
+
+    return Buffer.concat(packets);
+}
+
+/* ---------------- Fake RHMI UI & LocalSend mocks ---------------- */
+
+function createFakeUi() {
+    var textMap = Object.create(null);
+    var cellsMap = Object.create(null);
+    var visibleMap = Object.create(null);
+    var enabledMap = Object.create(null);
+    var clickHandlers = Object.create(null);
+    var visHandlers = [];
+    var openStates = [];
+    var closedStates = [];
+    var comps = Object.create(null);
+    var registeredResources = [];
+    var rhmiUpdates = [];
+
+    function getComp(name) {
+        if (!comps[name]) {
+            var ee = new EventEmitter();
+            ee.values = Object.create(null);
+            ee.id = Object.keys(comps).length + 1;
+            ee.getId = function () { return ee.id; };
+            ee.setValue = function (a, b, c, d) {
+                if (arguments.length === 3) {
+                    ee.values[a] = { argc: 3, val: b, type: c };
+                } else {
+                    ee.values[b] = { argc: 4, row: a, val: c, type: d };
+                }
+                return Promise.resolve();
+            };
+            comps[name] = ee;
+        }
+        return comps[name];
+    }
+
+    var rb = {
+        handles: Object.create(null),
+        getResourceHandle: function (uri) { return rb.handles[uri] || null; },
+        createResourceHandles: function (uris) {
+            uris.forEach(function (u) {
+                registeredResources.push(u);
+                rb.handles[u] = 'HANDLE:' + u;
+            });
+            return Promise.resolve(uris.map(function (u) { return rb.handles[u]; }));
+        }
+    };
+
+    var ui = {
+        textMap: textMap,
+        cellsMap: cellsMap,
+        visibleMap: visibleMap,
+        enabledMap: enabledMap,
+        openStates: openStates,
+        closedStates: closedStates,
+        registeredResources: registeredResources,
+        rhmiUpdates: rhmiUpdates,
+        rhmi: {
+            getResourceBundle: function () { return rb; },
+            update: function (arr) { rhmiUpdates.push(arr); return Promise.resolve(); }
+        },
+        comp: getComp,
+        text: function (name, val) { textMap[name] = val; return Promise.resolve(); },
+        cells: function (name, row, obj) { cellsMap[name] = Object.assign({}, obj); return Promise.resolve(); },
+        visible: function (name, on) { visibleMap[name] = !!on; return Promise.resolve(); },
+        enabled: function (name, on) { enabledMap[name] = !!on; return Promise.resolve(); },
+        onClick: function (name, fn) { clickHandlers[name] = fn; },
+        onVisible: function (fn) { visHandlers.push(fn); },
+        open: function (name) { openStates.push(name); return Promise.resolve(); },
+        close: function (name) { closedStates.push(name); return Promise.resolve(); },
+        click: function (name, ev) {
+            assert(clickHandlers[name], 'missing click handler: ' + name);
+            return Promise.resolve(clickHandlers[name](ev || {}));
+        },
+        emitVisible: function (name, vis) {
+            visHandlers.forEach(function (fn) { fn(name, vis); });
+        }
+    };
+    return ui;
+}
+
+function createFakeSettings(init) {
+    var vals = Object.assign({ remuxMp4: true, includeKept: false }, init || {});
+    return {
+        get: function (k) { return vals[k]; },
+        set: function (k, v) { vals[k] = v; }
+    };
+}
+
+/* ---------------- 1. Recordings Manager Tests ---------------- */
+
+test('recordings: scans BMW folders, parses metadata privately, enforces 10-clip max counter', function () {
+    var root = makeTempDir('ds-rec-');
+    var kept = makeTempDir('ds-kept-');
+    try {
+        var c1 = path.join(root, '03.10.2025_11_52_49_Event');
+        fs.mkdirSync(c1);
+        fs.writeFileSync(path.join(c1, '20251003_115250(20sec)_DriveRecorder_Event_all_cameras.ts'), Buffer.alloc(4096));
+        fs.writeFileSync(path.join(c1, '20251003_115250(20sec)_DriveRecorder_Event_all_cameras.jpg'), Buffer.from([0xff, 0xd8, 0xff]));
+        fs.writeFileSync(path.join(c1, '20251003_115250_Metadata.json'), JSON.stringify([{
+            VIN: 'WBA00000000000001',
+            entries: [
+                { id: 1, date: ' 3.10.2025', time: '11:52:50', velocity: 42.3, latitude: 37.0001, longitude: -122.0001 },
+                { id: 2, date: ' 3.10.2025', time: '11:53:09', velocity: 88.7, latitude: 37.0002, longitude: -122.0002 }
+            ]
+        }]));
+
+        var c2 = path.join(root, '19.04.2026_19_20_15_Crash');
+        fs.mkdirSync(c2);
+        fs.writeFileSync(path.join(c2, '20260419_192015(40sec)_DriveRecorder_Crash_front.ts'), Buffer.alloc(2048));
+        fs.writeFileSync(path.join(c2, '20260419_192015(40sec)_DriveRecorder_Crash_rear.ts'), Buffer.alloc(2048));
+
+        var k1 = path.join(kept, '01.01.2025_08_00_00_Event');
+        fs.mkdirSync(k1);
+        fs.writeFileSync(path.join(k1, '20250101_080000(40sec)_DriveRecorder_Event_all_cameras.ts'), Buffer.alloc(1024));
+
+        var sc = recordings.scanRecordings({ stockDir: root, keptDir: kept, includeKept: false });
+        assert.strictEqual(sc.stockCount, 2);
+        assert.strictEqual(sc.stockMax, 10);
+        assert.strictEqual(sc.keptAvailable, true);
+        assert.strictEqual(sc.keptCount, 1);
+        assert.strictEqual(sc.items.length, 2);
+
+        // Newest first: 2026 Crash before 2025 Event
+        assert.strictEqual(sc.items[0].kind, 'Crash');
+        assert.strictEqual(sc.items[0].videos.length, 2);
+        assert.strictEqual(sc.items[0].videos[0].cameraLabel, 'Front Camera');
+        assert.strictEqual(sc.items[0].videos[1].cameraLabel, 'Rear Camera');
+
+        assert.strictEqual(sc.items[1].kind, 'Event');
+        assert.strictEqual(sc.items[1].durationSec, 20);
+        assert.strictEqual(sc.items[1].maxKmh, 89);
+        assert(sc.items[1].thumbPath.endsWith('.jpg'));
+        // Privacy check: VIN and GPS must never appear in serialized recording object
+        var serialized = JSON.stringify(sc.items[1]);
+        assert.strictEqual(serialized.indexOf('WBA00000000000001'), -1);
+        assert.strictEqual(serialized.indexOf('37.0001'), -1);
+
+        // Include kept archive clips (read-only)
+        var scAll = recordings.scanRecordings({ stockDir: root, keptDir: kept, includeKept: true });
+        assert.strictEqual(scAll.items.length, 3);
+        assert.strictEqual(scAll.items[2].source, 'kept');
+        assert.strictEqual(scAll.items[2].canDelete, false);
+
+        // Export filename formatting
+        assert.strictEqual(
+            recordings.buildExportFileName(sc.items[1], 0, true),
+            'DriveRecorder_2025-10-03_11-52-49_Event.mp4'
+        );
+        assert.strictEqual(
+            recordings.buildExportFileName(sc.items[0], 1, false),
+            'DriveRecorder_2026-04-19_19-20-15_Crash_rear_camera.ts'
+        );
+
+        // Safe delete refuses read-only kept clips & outside paths
+        var rKeep = recordings.deleteRecording(scAll.items[2], { stockDir: root });
+        assert.strictEqual(rKeep.ok, false);
+        assert.strictEqual(rKeep.code, 'READONLY');
+
+        var rEscape = recordings.deleteRecording({ dirPath: kept, canDelete: true }, { stockDir: root });
+        assert.strictEqual(rEscape.ok, false);
+        assert.strictEqual(rEscape.code, 'EPERM');
+
+        // Delete valid stock clip
+        var rDel = recordings.deleteRecording(sc.items[1], { stockDir: root });
+        assert.strictEqual(rDel.ok, true);
+        assert.strictEqual(fs.existsSync(c1), false);
+
+        // Delete all remaining stock clips
+        var rAll = recordings.deleteAllRecordings(scAll.items, { stockDir: root });
+        assert.strictEqual(rAll.deleted, 2); // c1 alreadyGone=true counts ok, c2 deleted; kept skipped
+        assert.strictEqual(fs.existsSync(c2), false);
+        assert.strictEqual(fs.existsSync(k1), true);
+    } finally {
+        rmrf(root);
+        rmrf(kept);
+    }
+});
+
+/* ---------------- 2. Streaming TS -> MP4 Remuxer Tests ---------------- */
+
+test('ts_remux: losslessly remuxes synthetic H.264 TS to faststart MP4 with ctts', function () {
+    var dir = makeTempDir('ds-remux-');
+    var src = path.join(dir, 'clip.ts');
+    var dst = path.join(dir, 'clip.mp4');
+    fs.writeFileSync(src, buildSyntheticH264Ts({ bFrames: true }));
+
+    var progressVals = [];
+    return tsRemux.remuxTsToMp4(src, dst, {
+        onProgress: function (p) { progressVals.push(p); }
+    }).then(function (res) {
+        assert.strictEqual(res.frames, 3); // leading non-IDR trimmed cleanly
+        assert.strictEqual(res.width, 1280);
+        assert.strictEqual(res.height, 720);
+        assert.strictEqual(res.codec, 'avc1.42c01f');
+        assert(progressVals.length >= 2 && progressVals[progressVals.length - 1] === 100);
+
+        var mp4 = fs.readFileSync(dst);
+        assert.strictEqual(mp4.length, res.outputBytes);
+        // Faststart box order: ftyp -> moov -> mdat
+        assert.strictEqual(mp4.slice(4, 8).toString('ascii'), 'ftyp');
+        var ftypLen = mp4.readUInt32BE(0);
+        assert.strictEqual(mp4.slice(ftypLen + 4, ftypLen + 8).toString('ascii'), 'moov');
+        var moovLen = mp4.readUInt32BE(ftypLen);
+        var mdatPos = ftypLen + moovLen;
+        assert.strictEqual(mp4.slice(mdatPos + 4, mdatPos + 8).toString('ascii'), 'mdat');
+        var mdatLen = mp4.readUInt32BE(mdatPos);
+        assert.strictEqual(mdatPos + mdatLen, mp4.length);
+
+        // Verify ctts box present (reordered PTS/DTS) and stco points to mdatPos + 8
+        var moovBuf = mp4.slice(ftypLen, mdatPos);
+        assert(moovBuf.indexOf(Buffer.from('ctts', 'ascii')) >= 0);
+        var stcoIdx = moovBuf.indexOf(Buffer.from('stco', 'ascii'));
+        assert(stcoIdx >= 0);
+        var stcoVal = moovBuf.readUInt32BE(stcoIdx + 12);
+        assert.strictEqual(stcoVal, mdatPos + 8);
+
+        // Verify first sample in mdat starts with 4-byte length = 420 followed by 0x65 (IDR)
+        assert.strictEqual(mp4.readUInt32BE(mdatPos + 8), 420);
+        assert.strictEqual(mp4[mdatPos + 12], 0x65);
+        rmrf(dir);
+    }).catch(function (err) {
+        rmrf(dir);
+        throw err;
+    });
+});
+
+test('ts_remux: cancellation cleans up partial files and copyToTempAsync matches bytes', function () {
+    var dir = makeTempDir('ds-copy-');
+    var src = path.join(dir, 'clip.ts');
+    var dstMp4 = path.join(dir, 'cancelled.mp4');
+    var dstTs = path.join(dir, 'copied.ts');
+    var raw = buildSyntheticH264Ts();
+    fs.writeFileSync(src, raw);
+
+    return tsRemux.remuxTsToMp4(src, dstMp4, {
+        shouldCancel: function () { return true; }
+    }).then(function () {
+        throw new Error('Expected cancellation error');
+    }, function (err) {
+        assert(/Cancelled/i.test(err.message));
+        assert.strictEqual(fs.existsSync(dstMp4), false);
+        assert.strictEqual(fs.existsSync(dstMp4 + '.part'), false);
+        return tsRemux.copyToTempAsync(src, dstTs);
+    }).then(function (res) {
+        assert.strictEqual(res.outputBytes, raw.length);
+        assert(fs.readFileSync(dstTs).equals(raw));
+        rmrf(dir);
+    }).catch(function (err) {
+        rmrf(dir);
+        throw err;
+    });
+});
+
+/* ---------------- 3. Native Video Player Tests ---------------- */
+
+test('player: connects audio, plays file, handles sinkNotification & PAUSE->STOP workaround', function () {
+    var calls = [];
+    var mpHandlers = Object.create(null);
+    var amEvents = Object.create(null);
+    var mpProxy = { name: 'MP' };
+    var amProxy = { name: 'AM' };
+
+    var fakeSignals = {
+        watch: function (iface, inst, handlers) {
+            if (iface === playerMod.IFACE_MP) {
+                mpHandlers = handlers;
+                return Promise.resolve({ proxy: mpProxy, shutdown: function () { return Promise.resolve(); } });
+            }
+            return Promise.resolve({ proxy: amProxy, shutdown: function () { return Promise.resolve(); } });
+        },
+        on: function (proxy, name, fn) {
+            if (proxy === amProxy) amEvents[name] = fn;
+            return Promise.resolve();
+        },
+        call: function (proxy, method, params) {
+            calls.push({ proxy: proxy.name, method: method, params: params });
+            if (proxy === amProxy && method === 'connect') {
+                return Promise.resolve({ amError: 'E_OK', mainConnectionID: 77 });
+            }
+            return Promise.resolve({ EntError: 'OK', amError: 'E_OK' });
+        }
+    };
+
+    var p = new playerMod.NativeVideoPlayer({ signals: fakeSignals });
+    var progressEvents = [];
+    p.on('progress', function (ev) { progressEvents.push(ev); });
+
+    return p.play('/mnt/share/ent/driverecorder/x/a.ts', 20).then(function (ok) {
+        assert.strictEqual(ok, true);
+        assert.strictEqual(calls[0].method, 'connect');
+        assert.deepStrictEqual(calls[0].params, { sourceID: 1041, sinkID: 1024 });
+        assert.strictEqual(calls[1].method, 'playFile');
+        assert.strictEqual(calls[1].params.path, '/mnt/share/ent/driverecorder/x/a.ts');
+        assert.strictEqual(calls[1].params.languageCode, 7695972);
+        assert.strictEqual(calls[2].method, 'setTime');
+        assert.strictEqual(calls[2].params.newTimeElapsed, 1);
+
+        // Simulate MediaPlayer reporting PLAY and time update
+        mpHandlers.playerState('PLAYER_STATE_PLAY');
+        mpHandlers.currentItemTime({ elapsed: 5000, total: 20000 });
+        assert.strictEqual(progressEvents[progressEvents.length - 1].elapsedSec, 5);
+        assert.strictEqual(progressEvents[progressEvents.length - 1].fraction, 0.25);
+
+        // Simulate AudioManager sinkNotification (type 67, value 1)
+        amEvents.sinkNotification({ sinkID: 1024, notification: { type: 67, value: 1 } });
+        var soundCall = calls.filter(function (c) { return c.method === 'setMainSinkSoundProperty'; })[0];
+        assert(soundCall);
+        assert.deepStrictEqual(soundCall.params, { sinkID: 1024, soundProperty: { type: 26, value: 1 } });
+
+        // Pause, then stop -> must send PLAY PRESS+RELEASE before STOP PRESS+RELEASE!
+        mpHandlers.playerState('PLAYER_STATE_PAUSE');
+        calls.length = 0;
+        return p.stop();
+    }).then(function () {
+        var btnSeq = calls
+            .filter(function (c) { return c.method === 'sendButtonEvent'; })
+            .map(function (c) { return c.params.button + ':' + c.params.action; });
+        assert.deepStrictEqual(btnSeq, ['PLAY:PRESS', 'PLAY:RELEASE', 'STOP:PRESS', 'STOP:RELEASE']);
+        var disc = calls.filter(function (c) { return c.method === 'disconnect'; })[0];
+        assert(disc);
+        assert.strictEqual(disc.params.mainConnectionID, 77);
+    });
+});
+
+/* ---------------- 4. UI Controller E2E Flow Tests ---------------- */
+
+test('ui_controller: browse, thumbnail preview, play, send MP4 + cleanup + delete-after-send', function () {
+    var root = makeTempDir('ds-ui-rec-');
+    var tmpDir = makeTempDir('ds-ui-tmp-');
+    var c1 = path.join(root, '03.10.2025_11_52_49_Event');
+    var c2 = path.join(root, '19.04.2026_19_20_15_Crash');
+    fs.mkdirSync(c1);
+    fs.mkdirSync(c2);
+    fs.writeFileSync(path.join(c1, '20251003_115250(20sec)_DriveRecorder_Event_all_cameras.ts'), buildSyntheticH264Ts());
+    fs.writeFileSync(path.join(c1, '20251003_115250(20sec)_DriveRecorder_Event_all_cameras.jpg'), Buffer.from([0xff, 0xd8, 0xff]));
+    fs.writeFileSync(path.join(c2, '20260419_192015(40sec)_DriveRecorder_Crash_all_cameras.ts'), buildSyntheticH264Ts());
+    fs.writeFileSync(path.join(c2, '20260419_192015(40sec)_DriveRecorder_Crash_all_cameras.jpg'), Buffer.from([0xff, 0xd8, 0xff]));
+
+    var ui = createFakeUi();
+    var settings = createFakeSettings({ remuxMp4: true });
+    var playedFiles = [];
+    var stopCount = 0;
+
+    var fakePlayer = new EventEmitter();
+    fakePlayer.playerState = 'PLAYER_STATE_STOP';
+    fakePlayer.totalMs = 40000;
+    fakePlayer.play = function (fp) {
+        playedFiles.push(fp);
+        fakePlayer.playerState = 'PLAYER_STATE_PLAY';
+        fakePlayer.emit('state', 'PLAYER_STATE_PLAY');
+        return Promise.resolve(true);
+    };
+    fakePlayer.stop = function () {
+        stopCount++;
+        fakePlayer.playerState = 'PLAYER_STATE_STOP';
+        return Promise.resolve();
+    };
+    fakePlayer.togglePlayPause = function () { return Promise.resolve(); };
+    fakePlayer.pressButton = function () { return Promise.resolve(); };
+    fakePlayer.seekFraction = function () { return Promise.resolve(); };
+    fakePlayer.shutdown = function () { return Promise.resolve(); };
+
+    var sentCalls = [];
+    var closedClients = 0;
+    var activeMockClient = null;
+    function MockLocalSendClient() {
+        EventEmitter.call(this);
+        this.connected = false;
+        activeMockClient = this;
+    }
+    MockLocalSendClient.prototype = Object.create(EventEmitter.prototype);
+    MockLocalSendClient.prototype.start = function () {
+        var self = this;
+        this.connected = true;
+        setImmediate(function () { self.emit('connected'); });
+    };
+    MockLocalSendClient.prototype.startSharing = function () {
+        var st = {
+            active: true,
+            peers: [{ id: 'PEER1', alias: 'Chyiz iPhone', deviceModel: 'iPhone', trusted: true }]
+        };
+        return Promise.resolve({ ok: true, state: st });
+    };
+    MockLocalSendClient.prototype.sendFile = function (peerId, fp, meta) {
+        sentCalls.push({ peerId: peerId, path: fp, meta: meta, exists: fs.existsSync(fp) });
+        return Promise.resolve({ ok: true });
+    };
+    MockLocalSendClient.prototype.cancelTransfer = function () { return Promise.resolve({ ok: true }); };
+    MockLocalSendClient.prototype.refreshPeers = function () { return Promise.resolve({ ok: true }); };
+    MockLocalSendClient.prototype.close = function () { closedClients++; this.connected = false; };
+
+    var ctrl = new uiMod.DashcamUIController({
+        ui: ui,
+        settings: settings,
+        player: fakePlayer,
+        localsend: {
+            isAvailable: function () { return Promise.resolve(true); },
+            LocalSendClient: MockLocalSendClient
+        },
+        scanOpts: { stockDir: root, keptDir: '' },
+        tmpDir: tmpDir
+    });
+
+    ctrl.init();
+    assert(ui.textMap.LIST_SUMMARY.indexOf('2 / 10 recordings') === 0);
+    assert.strictEqual(ui.visibleMap.REC_0, true);
+    assert.strictEqual(ui.visibleMap.REC_1, true);
+    assert.strictEqual(ui.visibleMap.REC_2, false);
+
+    // BMW RHMI focus event on REC_1 updates REC_PREVIEW thumbnail
+    ui.comp('REC_1').emit('focus', { focus: true, row: 0 });
+
+    // Click first recording (2026 Crash) -> CLIP_DETAIL -> Play Video -> PLAYBACK
+    return new Promise(function (r) { setTimeout(r, 15); }).then(function () {
+        assert(ui.comp('REC_PREVIEW').values.Illustration.val.indexOf('20251003_115250') >= 0);
+        return ctrl.onRecordingClick(0);
+    }).then(function () {
+        assert.strictEqual(ui.openStates[ui.openStates.length - 1], 'CLIP_DETAIL');
+        return ui.click('BTN_DET_PLAY');
+    }).then(function () {
+        assert.strictEqual(ui.openStates[ui.openStates.length - 1], 'PLAYBACK');
+        assert.strictEqual(playedFiles.length, 1);
+        assert.strictEqual(ui.comp('PLAYBACK_VIDEO').values.Illustration.val, 'gid://GID_DYNAMIC_ENT_USB_VIDEOPICTURE');
+        // Verify toolBarButton uses 3-arg setValue (no row index)
+        assert.strictEqual(ui.comp('TB_PLAY_PAUSE').values.ToolbarIcon.argc, 3);
+        assert.strictEqual(ui.comp('TB_PLAY_PAUSE').values.ToolbarText.argc, 3);
+        assert.strictEqual(ui.comp('TB_PREV').values.ToolbarIcon.argc, 3);
+        assert.strictEqual(ui.comp('TB_NEXT').values.ToolbarIcon.argc, 3);
+
+        // Tap Send directly from playback toolbar -> stops playback and opens SEND_SCREEN
+        return ui.click('TB_SEND');
+    }).then(function () {
+        assert(stopCount >= 1);
+        assert.strictEqual(ui.openStates[ui.openStates.length - 1], 'SEND_SCREEN');
+        return new Promise(function (r) { setTimeout(r, 30); });
+    }).then(function () {
+        assert.strictEqual(ui.visibleMap.SND_PEER_0, true);
+        assert.strictEqual(ui.cellsMap.SND_PEER_0.Text1stRow, 'Chyiz iPhone');
+
+        // Tap peer 0 -> remuxes TS to MP4 in tmpDir and calls sendFile
+        return ui.click('SND_PEER_0');
+    }).then(function () {
+        assert.strictEqual(sentCalls.length, 1);
+        assert.strictEqual(sentCalls[0].exists, true);
+        assert(sentCalls[0].path.endsWith('.mp4'));
+        assert.strictEqual(sentCalls[0].meta.title, 'DriveRecorder_2026-04-19_19-20-15_Crash.mp4');
+        assert.strictEqual(sentCalls[0].meta.mimeType, 'video/mp4');
+
+        // Emit transfer_done -> staging file must be deleted and SEND_DONE_POPUP opens
+        activeMockClient.emit('transfer_done', {
+            transfer: { direction: 'out', state: 'done', peerAlias: 'Chyiz iPhone' }
+        });
+        assert.strictEqual(fs.existsSync(sentCalls[0].path), false);
+        assert.strictEqual(ui.openStates[ui.openStates.length - 1], 'SEND_DONE_POPUP');
+
+        // Click "Delete from Car" right from SEND_DONE_POPUP -> deletes clip, closes LocalSend, updates counter!
+        ui.closedStates.length = 0;
+        return ui.click('BTN_DONE_DELETE');
+    }).then(function () {
+        assert.strictEqual(fs.existsSync(c2), false);
+        assert.strictEqual(fs.existsSync(c1), true);
+        assert(ui.textMap.LIST_SUMMARY.indexOf('1 / 10 recordings') === 0);
+        assert(closedClients >= 1);
+        assert.deepStrictEqual(ui.closedStates, ['SEND_DONE_POPUP']);
+        // Verify friendlySendError never leaks raw Node/OS errors
+        var leaked = uiMod.friendlySendError(new Error('EACCES: permission denied, open /tmp/secret'));
+        assert.strictEqual(leaked.indexOf('EACCES'), -1);
+        assert.strictEqual(leaked.indexOf('/tmp/secret'), -1);
+        rmrf(root);
+        rmrf(tmpDir);
+    }).catch(function (err) {
+        rmrf(root);
+        rmrf(tmpDir);
+        throw err;
+    });
+});
+
+test('ui_controller: handles missing mgu-localsend gracefully', function () {
+    var root = makeTempDir('ds-nols-');
+    var c1 = path.join(root, '03.10.2025_11_52_49_Event');
+    fs.mkdirSync(c1);
+    fs.writeFileSync(path.join(c1, '20251003_115250(20sec)_DriveRecorder_Event_all_cameras.ts'), Buffer.alloc(512));
+
+    var ui = createFakeUi();
+    var ctrl = new uiMod.DashcamUIController({
+        ui: ui,
+        settings: createFakeSettings(),
+        player: null,
+        localsend: { isAvailable: function () { return Promise.resolve(false); } },
+        scanOpts: { stockDir: root, keptDir: '' }
+    });
+    ctrl.init();
+    return ctrl.onRecordingClick(0).then(function () {
+        return ui.click('BTN_DET_SEND');
+    }).then(function () {
+        assert(/MGU LocalSend Service/i.test(ui.textMap.SND_STATUS));
+        assert.strictEqual(ui.visibleMap.SND_PEER_0, false);
+        rmrf(root);
+    }).catch(function (err) {
+        rmrf(root);
+        throw err;
+    });
+});
+
+/* ---------------- 5. Built Package Verification ---------------- */
+
+test('package: built .tgz has startUpGroups [929], toolbar PNGs, native playback XML, no oap-sdk', function () {
+    var repoRoot = path.resolve(__dirname, '..');
+    var appSpec = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
+    var tgzPath = path.join(repoRoot, 'dist', 'dashcam_sender@' + appSpec.version + '.tgz');
+    if (!fs.existsSync(tgzPath)) {
+        cp.execFileSync('python3', [path.join(repoRoot, 'scripts', 'build_app.py'), '--omit-sdk', 'dashcam_sender'], {
+            cwd: repoRoot,
+            stdio: 'pipe'
+        });
+    }
+    var listing = cp.execFileSync('tar', ['-tzf', tgzPath], { encoding: 'utf8' }).split(/\r?\n/);
+    assert(listing.indexOf('package/package.json') >= 0, 'missing package.json');
+    assert(!listing.some(function (l) { return l.indexOf('oap-sdk') >= 0; }), 'must not bundle oap-sdk');
+    assert(!listing.some(function (l) { return l.indexOf('toolbar_icons.pack') >= 0; }), 'must not bundle toolbar_icons.pack');
+    assert(listing.some(function (l) { return l.endsWith('/tb_send.png'); }), 'missing tb_send.png');
+    assert(listing.some(function (l) { return l.endsWith('/tb_delete.png'); }), 'missing tb_delete.png');
+
+    var pkg = JSON.parse(cp.execFileSync('tar', ['-xOzf', tgzPath, 'package/package.json'], { encoding: 'utf8' }));
+    assert.strictEqual(pkg.name, 'dashcam_sender');
+    assert.strictEqual(pkg.license, 'GPL-3.0-only');
+    assert.strictEqual(pkg.mguAppStartType, 'manually');
+    assert.deepStrictEqual(pkg.oapAppSettings.startUpGroups, [929]);
+
+    var xml = cp.execFileSync('tar', ['-xOzf', tgzPath, 'package/rhmiData/uiDescriptions/ID7/application.xml'], { encoding: 'utf8' });
+    assert(xml.indexOf('LT_State_DriveRecorder_Playback') >= 0, 'missing native playback layout');
+    assert(xml.indexOf('LT_Table_DriveRecorder_Progress') >= 0, 'missing native progress bar');
+    assert(xml.indexOf('LT_PreviewTable_1Graphic') >= 0, 'missing thumbnail preview layout');
+
+    var manifest = JSON.parse(cp.execFileSync('tar', ['-xOzf', tgzPath, 'package/manifest.json'], { encoding: 'utf8' }));
+    assert(manifest.proxies['de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer']);
+    assert.strictEqual(
+        manifest.proxies['de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer'].instances,
+        'VideoWidgetFrontInterruptExclusive'
+    );
+    assert(manifest.proxies['org.genivi.am.commandinterface.CommandControl']);
+});
+
+/* ---------------- Runner ---------------- */
+
+function runNext(idx) {
+    if (idx >= queue.length) {
+        console.log('\nPassed: ' + passed + ', Failed: ' + failed);
+        process.exit(failed > 0 ? 1 : 0);
+        return;
+    }
+    var item = queue[idx];
+    Promise.resolve().then(function () {
+        return item.fn();
+    }).then(function () {
+        passed++;
+        console.log('  PASS  ' + item.name);
+        runNext(idx + 1);
+    }).catch(function (err) {
+        failed++;
+        console.error('  FAIL  ' + item.name);
+        console.error('        ' + (err && err.stack || err));
+        runNext(idx + 1);
+    });
+}
+
+runNext(0);
