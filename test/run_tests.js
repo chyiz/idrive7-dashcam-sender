@@ -106,6 +106,8 @@ function buildSyntheticH264Ts(opts) {
     var pps = Buffer.from([0x68, 0xce, 0x3c, 0x80]);
     var sc4 = Buffer.from([0x00, 0x00, 0x00, 0x01]);
     var aud = Buffer.from([0x09, 0xf0]);
+    var sei = Buffer.from([0x06, 0x05, 0x04, 0xaa, 0xbb, 0xcc, 0x80]);
+    var eos = Buffer.from([0x0b]);
     var idr = Buffer.alloc(420, 0xaa);
     idr[0] = 0x65; // IDR slice
     var pSlice = Buffer.alloc(210, 0xbb);
@@ -114,13 +116,18 @@ function buildSyntheticH264Ts(opts) {
     var frames = [
         // Leading non-IDR frame BEFORE SPS/PPS/IDR -> should be trimmed cleanly
         { pts: 90000, dts: 90000, data: Buffer.concat([sc4, pSlice]) },
-        // Frame 0: AUD + SPS + PPS + IDR
-        { pts: 96000, dts: 96000, data: Buffer.concat([sc4, aud, sc4, sps, sc4, pps, sc4, idr]) },
+        // Frame 0: AUD + SPS + PPS + SEI + IDR + trailing EOS (SEI & EOS must be stripped!)
+        { pts: 96000, dts: 96000, data: Buffer.concat([sc4, aud, sc4, sps, sc4, pps, sc4, sei, sc4, idr, sc4, eos]) },
         // Frame 1: P-frame (with PTS > DTS if reordered)
         { pts: opts.bFrames ? 108000 : 102000, dts: 102000, data: Buffer.concat([sc4, pSlice]) },
         // Frame 2: P-frame
         { pts: 108000, dts: 108000, data: Buffer.concat([sc4, pSlice]) }
     ];
+    var extra = Number(opts.extraFrames) || 0;
+    for (var xf = 0; xf < extra; xf++) {
+        var t = 114000 + xf * 6000;
+        frames.push({ pts: t, dts: t, data: Buffer.concat([sc4, pSlice]) });
+    }
 
     var cc = 0;
     for (var i = 0; i < frames.length; i++) {
@@ -327,17 +334,18 @@ test('recordings: scans BMW folders, parses metadata privately, enforces 10-clip
 
 /* ---------------- 2. Streaming TS -> MP4 Remuxer Tests ---------------- */
 
-test('ts_remux: losslessly remuxes synthetic H.264 TS to faststart MP4 with ctts', function () {
+test('ts_remux: losslessly remuxes H.264 TS to iPhone-compatible chunked faststart MP4', function () {
     var dir = makeTempDir('ds-remux-');
     var src = path.join(dir, 'clip.ts');
     var dst = path.join(dir, 'clip.mp4');
-    fs.writeFileSync(src, buildSyntheticH264Ts({ bFrames: true }));
+    fs.writeFileSync(src, buildSyntheticH264Ts({ bFrames: true, extraFrames: 20 }));
 
     var progressVals = [];
     return tsRemux.remuxTsToMp4(src, dst, {
+        creationTimeMs: Date.UTC(2026, 3, 19, 19, 20, 15),
         onProgress: function (p) { progressVals.push(p); }
     }).then(function (res) {
-        assert.strictEqual(res.frames, 3); // leading non-IDR trimmed cleanly
+        assert.strictEqual(res.frames, 23); // leading non-IDR trimmed cleanly
         assert.strictEqual(res.width, 1280);
         assert.strictEqual(res.height, 720);
         assert.strictEqual(res.codec, 'avc1.42c01f');
@@ -345,8 +353,9 @@ test('ts_remux: losslessly remuxes synthetic H.264 TS to faststart MP4 with ctts
 
         var mp4 = fs.readFileSync(dst);
         assert.strictEqual(mp4.length, res.outputBytes);
-        // Faststart box order: ftyp -> moov -> mdat
+        // Faststart box order: ftyp (mp42) -> moov -> mdat
         assert.strictEqual(mp4.slice(4, 8).toString('ascii'), 'ftyp');
+        assert.strictEqual(mp4.slice(8, 12).toString('ascii'), 'mp42');
         var ftypLen = mp4.readUInt32BE(0);
         assert.strictEqual(mp4.slice(ftypLen + 4, ftypLen + 8).toString('ascii'), 'moov');
         var moovLen = mp4.readUInt32BE(ftypLen);
@@ -355,15 +364,21 @@ test('ts_remux: losslessly remuxes synthetic H.264 TS to faststart MP4 with ctts
         var mdatLen = mp4.readUInt32BE(mdatPos);
         assert.strictEqual(mdatPos + mdatLen, mp4.length);
 
-        // Verify ctts box present (reordered PTS/DTS) and stco points to mdatPos + 8
+        // Verify Apple-standard boxes (ctts, edts/elst, pasp, btrt) and multi-chunk stco
         var moovBuf = mp4.slice(ftypLen, mdatPos);
-        assert(moovBuf.indexOf(Buffer.from('ctts', 'ascii')) >= 0);
+        assert(moovBuf.indexOf(Buffer.from('ctts', 'ascii')) >= 0, 'missing ctts');
+        assert(moovBuf.indexOf(Buffer.from('edts', 'ascii')) >= 0, 'missing edts');
+        assert(moovBuf.indexOf(Buffer.from('elst', 'ascii')) >= 0, 'missing elst');
+        assert(moovBuf.indexOf(Buffer.from('pasp', 'ascii')) >= 0, 'missing pasp');
+        assert(moovBuf.indexOf(Buffer.from('btrt', 'ascii')) >= 0, 'missing btrt');
         var stcoIdx = moovBuf.indexOf(Buffer.from('stco', 'ascii'));
         assert(stcoIdx >= 0);
-        var stcoVal = moovBuf.readUInt32BE(stcoIdx + 12);
-        assert.strictEqual(stcoVal, mdatPos + 8);
+        var chunkCount = moovBuf.readUInt32BE(stcoIdx + 8);
+        assert.strictEqual(chunkCount, 2, '23 frames should split into 2 chunks (15 + 8)');
+        var stcoVal0 = moovBuf.readUInt32BE(stcoIdx + 12);
+        assert.strictEqual(stcoVal0, mdatPos + 8);
 
-        // Verify first sample in mdat starts with 4-byte length = 420 followed by 0x65 (IDR)
+        // Verify SEI & EOS were stripped: first sample in mdat starts directly with 4-byte length = 420 + 0x65 (IDR)
         assert.strictEqual(mp4.readUInt32BE(mdatPos + 8), 420);
         assert.strictEqual(mp4[mdatPos + 12], 0x65);
         rmrf(dir);

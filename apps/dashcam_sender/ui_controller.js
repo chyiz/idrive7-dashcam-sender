@@ -962,6 +962,7 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
 
     var lastRenderedPct = -1;
     var prepOpts = {
+        creationTimeMs: rec.timestampMs,
         shouldCancel: function () { return self.sendCancelRequested || !self.sendOpen; },
         onProgress: function (pct) {
             if (pct !== lastRenderedPct && (pct === 100 || pct - lastRenderedPct >= 5 || lastRenderedPct < 0)) {

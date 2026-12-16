@@ -22,6 +22,9 @@ var READ_BUF_BYTES = READ_CHUNK_PACKETS * TS_PACKET;
 var WRITE_FLUSH_BYTES = 512 * 1024;
 var MAX_FRAMES = 200000;
 var MAX_FRAME_BYTES = 8 * 1024 * 1024;
+var MAX_CHUNK_SAMPLES = 15;          // ~1 second chunks (matches Apple AVAssetWriter)
+var MAX_CHUNK_BYTES = 1024 * 1024;   // ~1 MB max chunk (matches ffmpeg & CoreMedia)
+var MP4_EPOCH_OFFSET = 2082844800;   // seconds from 1904-01-01 to 1970-01-01
 
 function payloadBounds(buf, off) {
     var afc = (buf[off + 3] >> 4) & 3;
@@ -181,11 +184,13 @@ function parseSpsDimensions(sps) {
     r.ue();     // seq_parameter_set_id
 
     var highProfiles = [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135];
+    var bitDepthLuma = 0;
+    var bitDepthChroma = 0;
     if (highProfiles.indexOf(profile) >= 0) {
         chroma = r.ue();
         if (chroma === 3) r.bit(); // separate_colour_plane_flag
-        r.ue(); // bit_depth_luma_minus8
-        r.ue(); // bit_depth_chroma_minus8
+        bitDepthLuma = r.ue();     // bit_depth_luma_minus8
+        bitDepthChroma = r.ue();   // bit_depth_chroma_minus8
         r.bit(); // qpprime_y_zero_transform_bypass_flag
         if (r.bit()) { // seq_scaling_matrix_present_flag
             var count = chroma !== 3 ? 8 : 12;
@@ -232,7 +237,11 @@ function parseSpsDimensions(sps) {
     var uy = (chroma === 1 ? 2 : 1) * (2 - frameOnly);
     return {
         w: wMbs * 16 - ux * (cl + cr),
-        h: (2 - frameOnly) * hUnits * 16 - uy * (ct + cb)
+        h: (2 - frameOnly) * hUnits * 16 - uy * (ct + cb),
+        profile: profile,
+        chroma: chroma,
+        bitDepthLuma: bitDepthLuma,
+        bitDepthChroma: bitDepthChroma
     };
 }
 
@@ -435,9 +444,111 @@ var UNITY_MATRIX = [].concat(
     u32(0), u32(0), u32(0x40000000)
 );
 
+function toMp4EpochSec(ms) {
+    if (typeof ms !== 'number' || !isFinite(ms) || ms <= 0) return 0;
+    var sec = Math.floor(ms / 1000) + MP4_EPOCH_OFFSET;
+    if (sec < 0 || sec > 0xffffffff) return 0;
+    return sec >>> 0;
+}
+
+function addUniqueParamSet(list, buf, maxCount) {
+    if (!buf || buf.length === 0) return;
+    for (var i = 0; i < list.length; i++) {
+        if (list[i].equals(buf)) return;
+    }
+    if (list.length < maxCount) {
+        list.push(Buffer.from(buf));
+    }
+}
+
+function buildChunkTables(sizes, mdatOffset) {
+    var chunkCounts = [];
+    var chunkOffsets = [];
+    var curOff = mdatOffset;
+    var chunkSamples = 0;
+    var chunkBytes = 0;
+    var chunkStartOff = curOff;
+
+    for (var i = 0; i < sizes.length; i++) {
+        var sz = sizes[i];
+        if (chunkSamples > 0 && (chunkSamples >= MAX_CHUNK_SAMPLES || chunkBytes + sz > MAX_CHUNK_BYTES)) {
+            chunkCounts.push(chunkSamples);
+            chunkOffsets.push(chunkStartOff);
+            chunkSamples = 0;
+            chunkBytes = 0;
+            chunkStartOff = curOff;
+        }
+        chunkSamples++;
+        chunkBytes += sz;
+        curOff += sz;
+    }
+    if (chunkSamples > 0) {
+        chunkCounts.push(chunkSamples);
+        chunkOffsets.push(chunkStartOff);
+    }
+
+    // Run-length encode stsc (only emit a new entry when samples_per_chunk changes).
+    var stscEntries = [];
+    var prevSpc = -1;
+    for (var c = 0; c < chunkCounts.length; c++) {
+        if (chunkCounts[c] !== prevSpc) {
+            stscEntries.push([c + 1, chunkCounts[c], 1]);
+            prevSpc = chunkCounts[c];
+        }
+    }
+
+    var stsc = Buffer.allocUnsafe(8 + stscEntries.length * 12);
+    stsc.writeUInt32BE(0, 0);
+    stsc.writeUInt32BE(stscEntries.length >>> 0, 4);
+    for (var e = 0; e < stscEntries.length; e++) {
+        stsc.writeUInt32BE(stscEntries[e][0] >>> 0, 8 + e * 12);
+        stsc.writeUInt32BE(stscEntries[e][1] >>> 0, 12 + e * 12);
+        stsc.writeUInt32BE(stscEntries[e][2] >>> 0, 16 + e * 12);
+    }
+
+    var stco = Buffer.allocUnsafe(8 + chunkOffsets.length * 4);
+    stco.writeUInt32BE(0, 0);
+    stco.writeUInt32BE(chunkOffsets.length >>> 0, 4);
+    for (var k = 0; k < chunkOffsets.length; k++) {
+        stco.writeUInt32BE(chunkOffsets[k] >>> 0, 8 + k * 4);
+    }
+
+    return {
+        stsc: makeBox('stsc', stsc),
+        stco: makeBox('stco', stco)
+    };
+}
+
+function buildAvcC(info) {
+    var spsList = (info.spsList && info.spsList.length) ? info.spsList : [info.sps];
+    var ppsList = (info.ppsList && info.ppsList.length) ? info.ppsList : [info.pps];
+    var sps0 = spsList[0];
+    var parts = [
+        [1, sps0[1], sps0[2], sps0[3], 0xff, (0xe0 | (spsList.length & 0x1f))]
+    ];
+    for (var i = 0; i < spsList.length; i++) {
+        parts.push(u16(spsList[i].length), spsList[i]);
+    }
+    parts.push([ppsList.length & 0xff]);
+    for (var j = 0; j < ppsList.length; j++) {
+        parts.push(u16(ppsList[j].length), ppsList[j]);
+    }
+    // ISO/IEC 14496-15 §5.3.3.1.2: High-profile streams require chroma/bitdepth extension bytes
+    // for strict Apple VideoToolbox / iOS AVPlayer decoding.
+    var profile = sps0[1];
+    if (profile !== 66 && profile !== 77 && profile !== 88) {
+        var chroma = (info.chroma !== undefined ? info.chroma : 1) & 3;
+        var luma = (info.bitDepthLuma || 0) & 7;
+        var chDepth = (info.bitDepthChroma || 0) & 7;
+        parts.push([0xfc | chroma, 0xf8 | luma, 0xf8 | chDepth, 0x00]);
+    }
+    return makeBox.apply(null, ['avcC'].concat(parts));
+}
+
 function buildMoov(info, mdatOffset) {
     var n = info.sizes.length;
     var i;
+    var epochSec = info.creationSec || 0;
 
     // Run-length encoded decoding time-to-sample (stts)
     var runs = [];
@@ -460,8 +571,13 @@ function buildMoov(info, mdatOffset) {
     stsz.writeUInt32BE(0, 0);
     stsz.writeUInt32BE(0, 4);
     stsz.writeUInt32BE(n >>> 0, 8);
+    var maxSampleSize = 0;
+    var totalSampleBytes = 0;
     for (i = 0; i < n; i++) {
-        stsz.writeUInt32BE(info.sizes[i] >>> 0, 12 + i * 4);
+        var ssz = info.sizes[i];
+        if (ssz > maxSampleSize) maxSampleSize = ssz;
+        totalSampleBytes += ssz;
+        stsz.writeUInt32BE(ssz >>> 0, 12 + i * 4);
     }
 
     var tables = [makeBox('stts', stts)];
@@ -487,19 +603,20 @@ function buildMoov(info, mdatOffset) {
         tables.push(makeBox('stss', stss));
     }
 
+    var chunks = buildChunkTables(info.sizes, mdatOffset);
     tables.push(
-        makeBox('stsc', [].concat(u32(0), u32(1), u32(1), u32(n), u32(1))),
+        chunks.stsc,
         makeBox('stsz', stsz),
-        makeBox('stco', [].concat(u32(0), u32(1), u32(mdatOffset)))
+        chunks.stco
     );
 
-    var avcC = makeBox(
-        'avcC',
-        [1, info.sps[1], info.sps[2], info.sps[3], 0xff, 0xe1].concat(u16(info.sps.length)),
-        info.sps,
-        [1].concat(u16(info.pps.length)),
-        info.pps
-    );
+    var avcC = buildAvcC(info);
+    var pasp = makeBox('pasp', [].concat(u32(1), u32(1)));
+    var durSec = info.totalDur > 0 ? (info.totalDur / CLOCK) : 1;
+    var avgBitrate = Math.min(0xffffffff, Math.max(1, Math.round((totalSampleBytes * 8) / durSec)));
+    var maxBitrate = Math.min(0xffffffff, Math.max(avgBitrate, Math.round(avgBitrate * 1.5)));
+    var btrt = makeBox('btrt', [].concat(u32(maxSampleSize), u32(maxBitrate), u32(avgBitrate)));
+
     var avc1 = makeBox(
         'avc1',
         [].concat(
@@ -509,7 +626,9 @@ function buildMoov(info, mdatOffset) {
             zeros(4), u16(1), zeros(32),
             u16(0x18), [255, 255]
         ),
-        avcC
+        avcC,
+        pasp,
+        btrt
     );
 
     var stbl = makeBox.apply(null, ['stbl', makeBox('stsd', [].concat(u32(0), u32(1)), avc1)].concat(tables));
@@ -521,14 +640,22 @@ function buildMoov(info, mdatOffset) {
     );
     var mdia = makeBox(
         'mdia',
-        makeBox('mdhd', [].concat(u32(0), u32(0), u32(0), u32(CLOCK), u32(info.totalDur), [0x55, 0xc4, 0, 0])),
-        makeBox('hdlr', [].concat(u32(0), u32(0), chars('vide'), zeros(12), chars('Video'), [0])),
+        makeBox('mdhd', [].concat(u32(0), u32(epochSec), u32(epochSec), u32(CLOCK), u32(info.totalDur), [0x55, 0xc4, 0, 0])),
+        makeBox('hdlr', [].concat(u32(0), u32(0), chars('vide'), zeros(12), chars('VideoHandler'), [0])),
         minf
+    );
+    var firstMediaTime = (info.shifts && info.shifts.length > 0) ? (info.shifts[0] >>> 0) : 0;
+    var edts = makeBox(
+        'edts',
+        makeBox('elst', [].concat(
+            u32(0), u32(1),
+            u32(info.totalDur), u32(firstMediaTime), u32(0x00010000)
+        ))
     );
     var tkhd = makeBox(
         'tkhd',
         [].concat(
-            u32(3), u32(0), u32(0), u32(1), u32(0), u32(info.totalDur),
+            u32(3), u32(epochSec), u32(epochSec), u32(1), u32(0), u32(info.totalDur),
             zeros(8), u16(0), u16(0), u16(0), u16(0),
             UNITY_MATRIX, u32(info.w * 65536), u32(info.h * 65536)
         )
@@ -536,11 +663,11 @@ function buildMoov(info, mdatOffset) {
     var mvhd = makeBox(
         'mvhd',
         [].concat(
-            u32(0), u32(0), u32(0), u32(CLOCK), u32(info.totalDur),
+            u32(0), u32(epochSec), u32(epochSec), u32(CLOCK), u32(info.totalDur),
             u32(0x10000), u16(0x100), zeros(10), UNITY_MATRIX, zeros(24), u32(2)
         )
     );
-    return makeBox('moov', mvhd, makeBox('trak', tkhd, mdia));
+    return makeBox('moov', mvhd, makeBox('trak', tkhd, edts, mdia));
 }
 
 function filterFrameNals(auBuf, state) {
@@ -555,21 +682,27 @@ function filterFrameNals(auBuf, state) {
         var e = list[i][1];
         var nalType = auBuf[s] & 0x1f;
         if (nalType === 7) {
-            if (!state.sps) state.sps = Buffer.from(auBuf.slice(s, e));
+            var spsBuf = auBuf.slice(s, e);
+            if (!state.sps) state.sps = Buffer.from(spsBuf);
+            if (state.spsList) addUniqueParamSet(state.spsList, spsBuf, 31);
             continue;
         }
         if (nalType === 8) {
-            if (!state.pps) state.pps = Buffer.from(auBuf.slice(s, e));
+            var ppsBuf = auBuf.slice(s, e);
+            if (!state.pps) state.pps = Buffer.from(ppsBuf);
+            if (state.ppsList) addUniqueParamSet(state.ppsList, ppsBuf, 255);
             continue;
         }
-        if (nalType === 9 || nalType === 12 || nalType === 0 || nalType > 23) continue;
+        // Keep strictly coded picture slice VCL NALs (1..5). Dropping SEI (6), AUD (9),
+        // EOSeq (10), EOS (11), filler (12), and reserved types prevents strict iOS
+        // VideoToolbox hardware decoders from rejecting non-standard encoder metadata.
         if (nalType === 5) {
             isKey = true;
             hasVcl = true;
-        } else if (nalType === 1) {
+            keep.push(list[i]);
+            sampleSize += 4 + (e - s);
+        } else if (nalType >= 1 && nalType <= 4) {
             hasVcl = true;
-        }
-        if (nalType === 1 || nalType === 5 || nalType === 6 || keep.length > 0) {
             keep.push(list[i]);
             sampleSize += 4 + (e - s);
         }
@@ -632,7 +765,7 @@ function remuxTsToMp4(srcPath, destPath, opts) {
     }
 
     // Pass 1: index frame sizes, timestamps, keyframes, and SPS/PPS using < 5 MB RAM.
-    var p1State = { sps: null, pps: null };
+    var p1State = { sps: null, pps: null, spsList: [], ppsList: [] };
     var sizes = [];
     var ptsList = [];
     var dtsList = [];
@@ -716,12 +849,18 @@ function remuxTsToMp4(srcPath, destPath, opts) {
             }
         }
 
-        var ftyp = makeBox('ftyp', chars('isom'), u32(0x200), chars('isomiso2avc1mp41'));
+        var ftyp = makeBox('ftyp', chars('mp42'), u32(1), chars('isomiso2avc1mp41mp42'));
         var moovInfo = {
             sps: p1State.sps,
             pps: p1State.pps,
+            spsList: p1State.spsList,
+            ppsList: p1State.ppsList,
             w: dim.w,
             h: dim.h,
+            chroma: dim.chroma,
+            bitDepthLuma: dim.bitDepthLuma,
+            bitDepthChroma: dim.bitDepthChroma,
+            creationSec: toMp4EpochSec(opts.creationTimeMs),
             totalDur: totalDur,
             durs: durs,
             shifts: shifts,
