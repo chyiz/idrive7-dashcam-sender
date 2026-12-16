@@ -162,6 +162,7 @@ function createFakeUi() {
     var cellsMap = Object.create(null);
     var visibleMap = Object.create(null);
     var enabledMap = Object.create(null);
+    var checkedMap = Object.create(null);
     var clickHandlers = Object.create(null);
     var visHandlers = [];
     var openStates = [];
@@ -206,6 +207,7 @@ function createFakeUi() {
         cellsMap: cellsMap,
         visibleMap: visibleMap,
         enabledMap: enabledMap,
+        checkedMap: checkedMap,
         openStates: openStates,
         closedStates: closedStates,
         registeredResources: registeredResources,
@@ -219,6 +221,7 @@ function createFakeUi() {
         cells: function (name, row, obj) { cellsMap[name] = Object.assign({}, obj); return Promise.resolve(); },
         visible: function (name, on) { visibleMap[name] = !!on; return Promise.resolve(); },
         enabled: function (name, on) { enabledMap[name] = !!on; return Promise.resolve(); },
+        checked: function (name, on) { checkedMap[name] = !!on; return Promise.resolve(); },
         onClick: function (name, fn) { clickHandlers[name] = fn; },
         onVisible: function (fn) { visHandlers.push(fn); },
         open: function (name) { openStates.push(name); return Promise.resolve(); },
@@ -591,10 +594,15 @@ test('ui_controller: browse, thumbnail preview, play, send MP4 + cleanup + delet
         assert.strictEqual(ui.comp('TB_PREV').values.ToolbarIcon.argc, 3);
         assert.strictEqual(ui.comp('TB_NEXT').values.ToolbarIcon.argc, 3);
 
-        // Tap Send directly from playback toolbar -> stops playback and opens SEND_SCREEN
+        // Tap Send directly from playback toolbar -> stops playback and opens EXPORT_SCOPE_POPUP (2 clips exist)
         return ui.click('TB_SEND');
     }).then(function () {
         assert(stopCount >= 1);
+        assert.strictEqual(ui.openStates[ui.openStates.length - 1], 'EXPORT_SCOPE_POPUP');
+        assert.strictEqual(ui.textMap.BTN_EXP_ALL, 'Send All (2)');
+        // Choose "Send This Recording" -> opens SEND_SCREEN
+        return ui.click('BTN_EXP_THIS');
+    }).then(function () {
         assert.strictEqual(ui.openStates[ui.openStates.length - 1], 'SEND_SCREEN');
         return new Promise(function (r) { setTimeout(r, 30); });
     }).then(function () {
@@ -662,6 +670,207 @@ test('ui_controller: handles missing mgu-localsend gracefully', function () {
         rmrf(root);
     }).catch(function (err) {
         rmrf(root);
+        throw err;
+    });
+});
+
+test('ui_controller: Send All uses sendMultipleFiles batch and 1-tap Delete All cleans up', function () {
+    var root = makeTempDir('ds-batch-rec-');
+    var tmpDir = makeTempDir('ds-batch-tmp-');
+    var c1 = path.join(root, '03.10.2025_11_52_49_Event');
+    var c2 = path.join(root, '19.04.2026_19_20_15_Crash');
+    fs.mkdirSync(c1);
+    fs.mkdirSync(c2);
+    fs.writeFileSync(path.join(c1, '20251003_115250(20sec)_DriveRecorder_Event_all_cameras.ts'), buildSyntheticH264Ts());
+    fs.writeFileSync(path.join(c2, '20260419_192015(40sec)_DriveRecorder_Crash_all_cameras.ts'), buildSyntheticH264Ts());
+
+    var ui = createFakeUi();
+    var batchCalls = [];
+    var activeClient = null;
+    function MockBatchClient() {
+        EventEmitter.call(this);
+        this.connected = false;
+        activeClient = this;
+    }
+    MockBatchClient.prototype = Object.create(EventEmitter.prototype);
+    MockBatchClient.prototype.start = function () {
+        var self = this;
+        this.connected = true;
+        setImmediate(function () { self.emit('connected'); });
+    };
+    MockBatchClient.prototype.startSharing = function () {
+        return Promise.resolve({
+            ok: true,
+            state: { active: true, peers: [{ id: 'P1', alias: 'My iPhone', deviceModel: 'iPhone' }] }
+        });
+    };
+    MockBatchClient.prototype.sendMultipleFiles = function (peerId, files) {
+        batchCalls.push({
+            peerId: peerId,
+            files: files.map(function (f) { return { path: f.path, title: f.title, mimeType: f.mimeType, exists: fs.existsSync(f.path) }; })
+        });
+        return Promise.resolve({ ok: true });
+    };
+    MockBatchClient.prototype.close = function () { this.connected = false; };
+
+    var ctrl = new uiMod.DashcamUIController({
+        ui: ui,
+        settings: createFakeSettings({ remuxMp4: true }),
+        player: null,
+        localsend: {
+            isAvailable: function () { return Promise.resolve(true); },
+            LocalSendClient: MockBatchClient
+        },
+        scanOpts: { stockDir: root, keptDir: '' },
+        tmpDir: tmpDir
+    });
+    ctrl.init();
+    assert.strictEqual(ui.visibleMap.BTN_SEND_ALL, true);
+    assert.strictEqual(ui.visibleMap.BTN_SELECT_MULTI, true);
+
+    return ui.click('BTN_SEND_ALL').then(function () {
+        assert.strictEqual(ui.openStates[ui.openStates.length - 1], 'SEND_SCREEN');
+        assert(ui.textMap.SND_CLIP_HDR.indexOf('2 recordings') === 0);
+        return new Promise(function (r) { setTimeout(r, 30); });
+    }).then(function () {
+        return ui.click('SND_PEER_0');
+    }).then(function () {
+        assert.strictEqual(batchCalls.length, 1);
+        assert.strictEqual(batchCalls[0].files.length, 2);
+        assert.strictEqual(batchCalls[0].files[0].exists, true);
+        assert.strictEqual(batchCalls[0].files[1].exists, true);
+        assert.strictEqual(batchCalls[0].files[0].title, 'DriveRecorder_2026-04-19_19-20-15_Crash.mp4');
+        assert.strictEqual(batchCalls[0].files[1].title, 'DriveRecorder_2025-10-03_11-52-49_Event.mp4');
+
+        activeClient.emit('transfer_done', {
+            transfer: { direction: 'out', state: 'done', peerAlias: 'My iPhone', filesTotal: 2, filesDone: 2 }
+        });
+        // Both staged MP4s unlinked immediately on transfer_done
+        assert.strictEqual(fs.existsSync(batchCalls[0].files[0].path), false);
+        assert.strictEqual(fs.existsSync(batchCalls[0].files[1].path), false);
+        assert.strictEqual(ui.openStates[ui.openStates.length - 1], 'SEND_DONE_POPUP');
+        assert.strictEqual(ui.textMap.DONE_POP_TITLE, '2 Videos Sent');
+        assert.strictEqual(ui.textMap.BTN_DONE_DELETE, 'Delete All (2)');
+
+        return ui.click('BTN_DONE_DELETE');
+    }).then(function () {
+        assert.strictEqual(fs.existsSync(c1), false);
+        assert.strictEqual(fs.existsSync(c2), false);
+        assert(ui.textMap.LIST_SUMMARY.indexOf('0 / 10 recordings') === 0);
+        assert.strictEqual(ui.visibleMap.BTN_SEND_ALL, false);
+        rmrf(root);
+        rmrf(tmpDir);
+    }).catch(function (err) {
+        rmrf(root);
+        rmrf(tmpDir);
+        throw err;
+    });
+});
+
+test('ui_controller: multi-select picks subset, falls back to sequential sendFile on older daemon, deletes only sent', function () {
+    var root = makeTempDir('ds-sel-rec-');
+    var tmpDir = makeTempDir('ds-sel-tmp-');
+    var c1 = path.join(root, '01.10.2025_10_00_00_Event');
+    var c2 = path.join(root, '02.10.2025_10_00_00_Event');
+    var c3 = path.join(root, '03.10.2025_10_00_00_Crash');
+    [c1, c2, c3].forEach(function (d, idx) {
+        fs.mkdirSync(d);
+        fs.writeFileSync(path.join(d, '2025100' + (idx + 1) + '_100000(20sec)_DriveRecorder_Event_all_cameras.ts'), buildSyntheticH264Ts());
+        fs.writeFileSync(path.join(d, '2025100' + (idx + 1) + '_100000(20sec)_DriveRecorder_Event_all_cameras.jpg'), Buffer.from([0xff, 0xd8, 0xff]));
+    });
+
+    var ui = createFakeUi();
+    var singleCalls = [];
+    var activeClient = null;
+    function MockLegacyClient() {
+        EventEmitter.call(this);
+        this.connected = false;
+        activeClient = this;
+    }
+    MockLegacyClient.prototype = Object.create(EventEmitter.prototype);
+    MockLegacyClient.prototype.start = function () {
+        var self = this;
+        this.connected = true;
+        setImmediate(function () { self.emit('connected'); });
+    };
+    MockLegacyClient.prototype.startSharing = function () {
+        return Promise.resolve({
+            ok: true,
+            state: { active: true, peers: [{ id: 'P1', alias: 'Legacy Phone', deviceModel: 'iPhone' }] }
+        });
+    };
+    MockLegacyClient.prototype.sendMultipleFiles = function () {
+        return Promise.reject(new Error('unknown operation: send_multiple_files'));
+    };
+    MockLegacyClient.prototype.sendFile = function (peerId, fp, meta) {
+        singleCalls.push({ peerId: peerId, path: fp, title: meta.title, exists: fs.existsSync(fp) });
+        return Promise.resolve({ ok: true });
+    };
+    MockLegacyClient.prototype.close = function () { this.connected = false; };
+
+    var ctrl = new uiMod.DashcamUIController({
+        ui: ui,
+        settings: createFakeSettings({ remuxMp4: false }),
+        player: null,
+        localsend: {
+            isAvailable: function () { return Promise.resolve(true); },
+            LocalSendClient: MockLegacyClient
+        },
+        scanOpts: { stockDir: root, keptDir: '' },
+        tmpDir: tmpDir
+    });
+    ctrl.init();
+
+    return ui.click('BTN_SELECT_MULTI').then(function () {
+        assert.strictEqual(ui.openStates[ui.openStates.length - 1], 'SELECT_CLIPS');
+        assert.strictEqual(ui.enabledMap.BTN_SEL_SEND, false);
+        // Check newest (index 0 = c3) and oldest (index 2 = c1), leaving middle (c2) unchecked
+        ui.comp('SEL_2').emit('focus', { focus: true, row: 0 });
+        return ui.click('SEL_0');
+    }).then(function () {
+        return ui.click('SEL_2');
+    }).then(function () {
+        assert.strictEqual(ui.checkedMap.SEL_0, true);
+        assert.strictEqual(ui.checkedMap.SEL_1, false);
+        assert.strictEqual(ui.checkedMap.SEL_2, true);
+        assert.strictEqual(ui.enabledMap.BTN_SEL_SEND, true);
+        return ui.click('BTN_SEL_SEND');
+    }).then(function () {
+        return new Promise(function (r) { setTimeout(r, 30); });
+    }).then(function () {
+        return ui.click('SND_PEER_0');
+    }).then(function () {
+        // Fallback started with first file
+        assert.strictEqual(singleCalls.length, 1);
+        assert.strictEqual(singleCalls[0].exists, true);
+        // Complete first file -> automatically triggers second file
+        activeClient.emit('transfer_done', {
+            transfer: { direction: 'out', state: 'done', peerAlias: 'Legacy Phone' }
+        });
+        return new Promise(function (r) { setTimeout(r, 20); });
+    }).then(function () {
+        assert.strictEqual(fs.existsSync(singleCalls[0].path), false);
+        assert.strictEqual(singleCalls.length, 2);
+        assert.strictEqual(singleCalls[1].exists, true);
+        // Complete second file -> SEND_DONE_POPUP opens with Delete Sent (2)
+        activeClient.emit('transfer_done', {
+            transfer: { direction: 'out', state: 'done', peerAlias: 'Legacy Phone' }
+        });
+        assert.strictEqual(fs.existsSync(singleCalls[1].path), false);
+        assert.strictEqual(ui.openStates[ui.openStates.length - 1], 'SEND_DONE_POPUP');
+        assert.strictEqual(ui.textMap.BTN_DONE_DELETE, 'Delete Sent (2)');
+        return ui.click('BTN_DONE_DELETE');
+    }).then(function () {
+        // c3 and c1 deleted, untouched middle clip c2 remains!
+        assert.strictEqual(fs.existsSync(c3), false);
+        assert.strictEqual(fs.existsSync(c1), false);
+        assert.strictEqual(fs.existsSync(c2), true);
+        assert(ui.textMap.LIST_SUMMARY.indexOf('1 / 10 recordings') === 0);
+        rmrf(root);
+        rmrf(tmpDir);
+    }).catch(function (err) {
+        rmrf(root);
+        rmrf(tmpDir);
         throw err;
     });
 });

@@ -53,8 +53,36 @@
         ["button", "BTN_PREV_PAGE", "Previous Page", {"2": 0}],
         ["button", "BTN_NEXT_PAGE", "Next Page", {"2": 0}],
         ["separator", "MAIN_SEP", ""],
+        ["tworow", "BTN_SEND_ALL", "Send All Recordings", {"2": 0}],
+        ["tworow", "BTN_SELECT_MULTI", "Select Recordings", {"2": 0}],
         ["button", "BTN_REFRESH", "Refresh Recordings"],
         ["tworow", "BTN_SETTINGS", "Settings"]
+      ]
+    },
+    {
+      "name": "SELECT_CLIPS",
+      "kind": "listWithPreview",
+      "title": "Select Recordings",
+      "parentState": "MAIN",
+      "previewName": "SEL_PREVIEW",
+      "items": [
+        ["header", "SEL_SUMMARY", "Select Recordings"],
+        ["checkbox", "SEL_0", "", {"2": 0, "preview": true}],
+        ["checkbox", "SEL_1", "", {"2": 0, "preview": true}],
+        ["checkbox", "SEL_2", "", {"2": 0, "preview": true}],
+        ["checkbox", "SEL_3", "", {"2": 0, "preview": true}],
+        ["checkbox", "SEL_4", "", {"2": 0, "preview": true}],
+        ["checkbox", "SEL_5", "", {"2": 0, "preview": true}],
+        ["checkbox", "SEL_6", "", {"2": 0, "preview": true}],
+        ["checkbox", "SEL_7", "", {"2": 0, "preview": true}],
+        ["checkbox", "SEL_8", "", {"2": 0, "preview": true}],
+        ["checkbox", "SEL_9", "", {"2": 0, "preview": true}],
+        ["button", "BTN_SEL_PREV_PAGE", "Previous Page", {"2": 0}],
+        ["button", "BTN_SEL_NEXT_PAGE", "Next Page", {"2": 0}],
+        ["separator", "SEL_SEP", ""],
+        ["button", "BTN_SEL_TOGGLE_ALL", "Select All"],
+        ["tworow", "BTN_SEL_SEND", "Send Selected"],
+        ["tworow", "BTN_SEL_DELETE", "Delete Selected"]
       ]
     },
     {
@@ -171,6 +199,31 @@
         ["text3", "DONE_POP_BODY", ""],
         ["popupbutton", "BTN_DONE_KEEP", "Keep on Car"],
         ["popupbutton", "BTN_DONE_DELETE", "Delete from Car"]
+      ]
+    },
+    {
+      "name": "EXPORT_SCOPE_POPUP",
+      "kind": "popUp",
+      "widget": "LT_State_PopupSmall",
+      "touchClosable": true,
+      "items": [
+        ["text", "EXP_POP_TITLE", "Send Recordings"],
+        ["text3", "EXP_POP_BODY", ""],
+        ["popupbutton", "BTN_EXP_THIS", "Send This Recording"],
+        ["popupbutton", "BTN_EXP_ALL", "Send All Recordings"],
+        ["popupbutton", "BTN_EXP_SELECT", "Select Multiple"],
+        ["popupbutton", "BTN_EXP_CANCEL", "Cancel"]
+      ]
+    },
+    {
+      "name": "DELETE_BATCH_POPUP",
+      "kind": "popUp",
+      "widget": "LT_State_PopupSmall",
+      "items": [
+        ["text", "DELBAT_POP_TITLE", "Delete Selected Recordings?"],
+        ["text3", "DELBAT_POP_BODY", ""],
+        ["popupbutton", "BTN_DELBAT_CONFIRM", "Delete"],
+        ["popupbutton", "BTN_DELBAT_CANCEL", "Cancel"]
       ]
     },
     {

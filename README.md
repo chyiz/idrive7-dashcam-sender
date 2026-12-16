@@ -6,9 +6,9 @@ A native BMW iDrive 7 app for browsing, playing, converting, wirelessly exportin
 
 - **Recording library with storage counter:** Lists saved BMW Drive Recorder clips newest-first with live camera thumbnail previews and a storage counter (`N / 10 recordings`, plus total size). Also optionally surfaces kept dashcam archive clips when present.
 - **Full-screen in-car video playback:** Uses BMW iDrive's native hardware video playback with Play/Pause, Previous/Next clip, and interactive timeline scrubbing.
-- **Wireless export to phone or computer:** Sends videos over car Wi-Fi (including active Wireless CarPlay) using the optional **MGU LocalSend Service** from MGU Store—zero background processes when closed.
-- **Optional lossless MP4 conversion:** Converts BMW's `.ts` camera recordings into standard `.mp4` files with zero re-encoding so videos save and play directly in iPhone Photos, Android Gallery, and web browsers (or turn conversion off to send the original `.ts` file).
-- **Quick cleanup:** Delete individual recordings from the detail screen, the playback toolbar, or in one tap right after sending—plus a Delete All option in Settings.
+- **Wireless export to phone or computer:** Sends a single recording, a hand-picked multi-selection, or all recordings at once in a single LocalSend transfer over car Wi-Fi (including active Wireless CarPlay) using the optional **MGU LocalSend Service** from MGU Store—zero background processes when closed.
+- **Optional lossless MP4 conversion:** Converts BMW's `.ts` camera recordings into standard faststart `.mp4` files with zero re-encoding so videos save and play directly in iPhone Photos, Android Gallery, and web browsers (or turn conversion off to send the original `.ts` file).
+- **Quick cleanup:** Delete individual recordings from the detail screen or playback toolbar, delete selected clips from the multi-select view, delete sent recordings (or all recordings) in one tap right after sending, or use Delete All in Settings.
 
 ## Requirements
 
