@@ -19,6 +19,7 @@ var EventEmitter = require('events');
 var APP_DIR = path.resolve(__dirname, '..', 'apps', 'dashcam_sender');
 var recordings = require(path.join(APP_DIR, 'recordings'));
 var tsRemux = require(path.join(APP_DIR, 'ts_remux'));
+var h264Cavlc = require(path.join(APP_DIR, 'h264_cavlc'));
 var playerMod = require(path.join(APP_DIR, 'player'));
 var uiMod = require(path.join(APP_DIR, 'ui_controller'));
 
@@ -875,7 +876,212 @@ test('ui_controller: multi-select picks subset, falls back to sequential sendFil
     });
 });
 
-/* ---------------- 5. Built Package Verification ---------------- */
+/* ---------------- 5. CAVLC Stuffing Trimmer & Cancel/Decline Tests ---------------- */
+
+function TestBitWriter() {
+    this.bits = [];
+}
+TestBitWriter.prototype.u = function (val, n) {
+    for (var i = n - 1; i >= 0; i--) this.bits.push((val >>> i) & 1);
+};
+TestBitWriter.prototype.ue = function (v) {
+    var code = v + 1;
+    var len = 0;
+    var tmp = code;
+    while (tmp > 0) { len++; tmp >>>= 1; }
+    for (var i = 0; i < len - 1; i++) this.bits.push(0);
+    this.u(code, len);
+};
+TestBitWriter.prototype.se = function (v) {
+    this.ue(v <= 0 ? -2 * v : 2 * v - 1);
+};
+TestBitWriter.prototype.finishNal = function (nalHeaderByte) {
+    this.bits.push(1); // rbsp_stop_one_bit
+    while (this.bits.length % 8 !== 0) this.bits.push(0);
+    var rbsp = [];
+    for (var i = 0; i < this.bits.length; i += 8) {
+        var b = 0;
+        for (var j = 0; j < 8; j++) b = (b << 1) | this.bits[i + j];
+        rbsp.push(b);
+    }
+    // Insert H.264 00 00 03 emulation prevention bytes
+    var out = [nalHeaderByte];
+    var zeros = 0;
+    for (var k = 0; k < rbsp.length; k++) {
+        var byte = rbsp[k];
+        if (zeros === 2 && byte <= 3) {
+            out.push(3);
+            zeros = 0;
+        }
+        out.push(byte);
+        zeros = byte === 0 ? Math.min(2, zeros + 1) : 0;
+    }
+    return Buffer.from(out);
+};
+
+test('h264_cavlc + ts_remux: trims BMW 0xFF TS stuffing exactly while preserving real 0xFF tail and EPB', function () {
+    // 1x1 MB (16x16) Constrained Baseline CAVLC SPS + PPS
+    var sw = new TestBitWriter();
+    sw.u(66, 8); sw.u(0x40, 8); sw.u(30, 8); // profile=66, constraint_set1=1, level=30
+    sw.ue(0); // sps_id
+    sw.ue(0); // log2_max_frame_num_minus4 = 0 -> 4-bit frame_num
+    sw.ue(2); // pic_order_cnt_type = 2
+    sw.ue(1); // max_num_ref_frames = 1
+    sw.u(0, 1); // gaps_in_frame_num_value_allowed_flag
+    sw.ue(0); // pic_width_in_mbs_minus1 = 0 (1 MB)
+    sw.ue(0); // pic_height_in_map_units_minus1 = 0 (1 MB)
+    sw.u(1, 1); // frame_mbs_only_flag = 1
+    sw.u(1, 1); // direct_8x8_inference_flag = 1
+    sw.u(0, 1); // frame_cropping_flag = 0
+    sw.u(0, 1); // vui_parameters_present_flag = 0
+    var sps = sw.finishNal(0x67);
+
+    var pw = new TestBitWriter();
+    pw.ue(0); // pps_id
+    pw.ue(0); // sps_id
+    pw.u(0, 1); // entropy_coding_mode_flag = 0 (CAVLC)
+    pw.u(0, 1); // bottom_field_pic_order_in_frame_present_flag
+    pw.ue(0); // num_slice_groups_minus1 = 0
+    pw.ue(0); // num_ref_idx_l0_default_active_minus1 = 0
+    pw.ue(0); // num_ref_idx_l1_default_active_minus1 = 0
+    pw.u(0, 1); // weighted_pred_flag
+    pw.u(0, 2); // weighted_bipred_idc
+    pw.se(0); pw.se(0); pw.se(0); // qp offsets
+    pw.u(1, 1); // deblocking_filter_control_present_flag = 1
+    pw.u(0, 1); // constrained_intra_pred_flag
+    pw.u(0, 1); // redundant_pic_cnt_present_flag
+    var pps = pw.finishNal(0x68);
+
+    var ctx = h264Cavlc.buildTrimContext(sps, pps);
+    assert(ctx, 'expected valid Baseline CAVLC trim context');
+
+    // Slice A: Normal IDR I_16x16 slice (ends in non-0xFF) + 50 trailing 0xFF stuffing bytes
+    var s1 = new TestBitWriter();
+    s1.ue(0); s1.ue(7); s1.ue(0); // first_mb=0, slice_type=7(I), pps_id=0
+    s1.u(0, 4); // frame_num=0
+    s1.ue(0); // idr_pic_id=0
+    s1.u(0, 1); s1.u(0, 1); // dec_ref_pic_marking (IDR)
+    s1.se(0); // slice_qp_delta
+    s1.ue(1); // disable_deblocking_filter_idc=1
+    s1.ue(1); // mb_type=1 (I_16x16, cbpLuma=0, cbpChroma=0)
+    s1.ue(0); // intra_chroma_pred_mode=0
+    s1.se(0); // mb_qp_delta=0
+    s1.u(1, 1); // Intra16x16DC coeff_token (nC=0: tc=0, t1=0 -> '1')
+    var nalA = s1.finishNal(0x65);
+    assert.notStrictEqual(nalA[nalA.length - 1], 0xff);
+    var paddedA = Buffer.concat([nalA, Buffer.alloc(50, 0xff)]);
+    assert.strictEqual(h264Cavlc.findExactSliceEnd(paddedA, 0, paddedA.length, ctx), nalA.length);
+
+    // Slice B: Genuine 0xFF-ending P slice with I_16x16 MB (7 trailing '1' data bits + stop '1' = 0xFF!)
+    var nalB = null;
+    for (var qp = 0; qp < 32; qp++) {
+        var s2 = new TestBitWriter();
+        s2.ue(0); s2.ue(5); s2.ue(0); // first_mb=0, slice_type=5(P), pps_id=0
+        s2.u(1, 4); // frame_num=1
+        s2.u(0, 1); // num_ref_idx_active_override_flag=0
+        s2.u(0, 1); // ref_pic_list_modification_flag_l0=0
+        s2.u(0, 1); // adaptive_ref_pic_marking_mode_flag=0
+        s2.se(qp);
+        s2.ue(1);   // disable_deblocking_filter_idc=1
+        s2.ue(0);   // mb_skip_run=0
+        s2.ue(6);   // mb_type=6 (5 + 1 = I_16x16, cbpLuma=0, cbpChroma=0)
+        s2.ue(0);   // intra_chroma_pred_mode=0
+        s2.se(0);   // mb_qp_delta=0
+        // Intra16x16DC (nC=0): tc=3, t1=3 -> code 3 (5 bits: 00011)
+        s2.u(3, 5);
+        // 3 trailing_ones_sign_flag = 111 (3 ones)
+        s2.u(7, 3);
+        // total_zeros (tc=3, tz=1) -> code 7 (3 bits: 111)
+        s2.u(7, 3);
+        // run_before for 2 transitions (tc - 1 = 2): both rb=0 (code 1, 1 bit) -> 10 consecutive '1' bits!
+        s2.u(1, 1);
+        s2.u(1, 1);
+        var cand = s2.finishNal(0x41);
+        if (cand[cand.length - 1] === 0xff) {
+            nalB = cand;
+            break;
+        }
+    }
+    assert(nalB && nalB[nalB.length - 1] === 0xff, 'expected synthetic genuine 0xFF-ending slice');
+    var paddedB = Buffer.concat([nalB, Buffer.alloc(40, 0xff)]);
+    // Must trim ONLY the 40 stuffing bytes and PRESERVE the genuine final 0xFF byte!
+    assert.strictEqual(h264Cavlc.findExactSliceEnd(paddedB, 0, paddedB.length, ctx), nalB.length);
+
+    // Slice C: Valid P slice containing an I_PCM macroblock with internal 00 00 03 EPBs + 30 trailing 0xFF bytes
+    var s3 = new TestBitWriter();
+    s3.ue(0); s3.ue(5); s3.ue(0); // first_mb=0, slice_type=5(P), pps_id=0
+    s3.u(1, 4); // frame_num=1
+    s3.u(0, 1); // num_ref_idx_active_override_flag=0
+    s3.u(0, 1); // ref_pic_list_modification_flag_l0=0
+    s3.u(0, 1); // adaptive_ref_pic_marking_mode_flag=0
+    s3.se(0);   // slice_qp_delta=0
+    s3.ue(1);   // disable_deblocking_filter_idc=1
+    s3.ue(0);   // mb_skip_run=0
+    s3.ue(30);  // mb_type=30 (5 + 25 = I_PCM in P slice)
+    while (s3.bits.length % 8 !== 0) s3.u(0, 1); // pcm_alignment_zero_bit
+    for (var pcm = 0; pcm < 384; pcm++) s3.u(pcm < 10 ? 0 : 0x55, 8); // triggers multiple 00 00 03 EPBs!
+    var nalC = s3.finishNal(0x41);
+    assert(nalC.indexOf(Buffer.from([0, 0, 3])) >= 0, 'expected 00 00 03 EPB in nalC');
+    var paddedC = Buffer.concat([nalC, Buffer.alloc(30, 0xff)]);
+    assert.strictEqual(h264Cavlc.findExactSliceEnd(paddedC, 0, paddedC.length, ctx), nalC.length);
+
+    // Full end-to-end BMW afc=1 0xFF-stuffed MPEG-TS -> MP4 remux verifying exact stsz sample sizes
+    var tmpDir = makeTempDir('ds-cavlc-remux-');
+    var tsPath = path.join(tmpDir, 'bmw_stuffed.ts');
+    var mp4Path = path.join(tmpDir, 'clean.mp4');
+
+    function makeBmwStuffedTsPkt(pid, pusi, cc, payload) {
+        var pkt = Buffer.alloc(188, 0xff);
+        pkt[0] = 0x47;
+        pkt[1] = (pusi ? 0x40 : 0) | ((pid >> 8) & 0x1f);
+        pkt[2] = pid & 0xff;
+        pkt[3] = 0x10 | (cc & 0x0f); // afc=1: leaves raw 0xFF tail bytes in payload!
+        payload.copy(pkt, 4, 0, Math.min(184, payload.length));
+        return pkt;
+    }
+    var pat = Buffer.from([0x00, 0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xe1, 0x00, 0, 0, 0, 0]);
+    var pmt = Buffer.from([0x00, 0x02, 0xb0, 0x12, 0x00, 0x01, 0xc1, 0x00, 0x00, 0xe1, 0x01, 0xf0, 0x00, 0x1b, 0xe1, 0x01, 0xf0, 0x00, 0, 0, 0, 0]);
+    var pkts = [makeBmwStuffedTsPkt(0x000, true, 0, pat), makeBmwStuffedTsPkt(0x100, true, 0, pmt)];
+    var sc4 = Buffer.from([0, 0, 0, 1]);
+    var frameList = [
+        Buffer.concat([sc4, sps, sc4, pps, sc4, nalA]),
+        Buffer.concat([sc4, nalB]),
+        Buffer.concat([sc4, nalC])
+    ];
+    var cc = 0;
+    for (var fi = 0; fi < frameList.length; fi++) {
+        var pesHdr = Buffer.alloc(14);
+        pesHdr[0] = 0; pesHdr[1] = 0; pesHdr[2] = 1; pesHdr[3] = 0xe0;
+        pesHdr[6] = 0x80; pesHdr[7] = 0x80; pesHdr[8] = 5;
+        writePtsBytes(pesHdr, 9, 0x02, 90000 + fi * 6000);
+        var es = Buffer.concat([pesHdr, frameList[fi]]);
+        for (var p = 0; p < es.length; p += 184) {
+            pkts.push(makeBmwStuffedTsPkt(0x101, p === 0, cc++, es.slice(p, Math.min(es.length, p + 184))));
+        }
+    }
+    fs.writeFileSync(tsPath, Buffer.concat(pkts));
+
+    return tsRemux.remuxTsToMp4(tsPath, mp4Path).then(function (res) {
+        assert.strictEqual(res.frames, 3);
+        var out = fs.readFileSync(mp4Path);
+        var stszIdx = out.indexOf(Buffer.from('stsz'));
+        assert(stszIdx > 0);
+        var count = out.readUInt32BE(stszIdx + 12);
+        assert.strictEqual(count, 3);
+        var s0 = out.readUInt32BE(stszIdx + 16);
+        var s1sz = out.readUInt32BE(stszIdx + 20);
+        var s2sz = out.readUInt32BE(stszIdx + 24);
+        assert.strictEqual(s0, 4 + nalA.length, 'frame 0 must match exact trimmed nalA length');
+        assert.strictEqual(s1sz, 4 + nalB.length, 'frame 1 must preserve genuine 0xFF byte of nalB');
+        assert.strictEqual(s2sz, 4 + nalC.length, 'frame 2 must preserve EPB bytes of nalC');
+        rmrf(tmpDir);
+    }).catch(function (err) {
+        rmrf(tmpDir);
+        throw err;
+    });
+});
+
+/* ---------------- 6. Built Package Verification ---------------- */
 
 test('package: built .tgz has startUpGroups [929], toolbar PNGs, native playback XML, no oap-sdk', function () {
     var repoRoot = path.resolve(__dirname, '..');
@@ -893,6 +1099,7 @@ test('package: built .tgz has startUpGroups [929], toolbar PNGs, native playback
     assert(!listing.some(function (l) { return l.indexOf('toolbar_icons.pack') >= 0; }), 'must not bundle toolbar_icons.pack');
     assert(listing.some(function (l) { return l.endsWith('/tb_send.png'); }), 'missing tb_send.png');
     assert(listing.some(function (l) { return l.endsWith('/tb_delete.png'); }), 'missing tb_delete.png');
+    assert(listing.some(function (l) { return l.endsWith('/h264_cavlc.js'); }), 'missing h264_cavlc.js');
 
     var pkg = JSON.parse(cp.execFileSync('tar', ['-xOzf', tgzPath, 'package/package.json'], { encoding: 'utf8' }));
     assert.strictEqual(pkg.name, 'dashcam_sender');

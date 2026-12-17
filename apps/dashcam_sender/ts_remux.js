@@ -12,6 +12,7 @@
  * Strict Node 8.16.2 (ES2017): no optional chaining, no ??, no object spread.
  */
 var fs = require('fs');
+var h264Cavlc = require('./h264_cavlc');
 
 var TS_PACKET = 188;
 var TS_SYNC = 0x47;
@@ -670,12 +671,13 @@ function buildMoov(info, mdatOffset) {
     return makeBox('moov', mvhd, makeBox('trak', tkhd, edts, mdia));
 }
 
-function filterFrameNals(auBuf, state) {
+function filterFrameNals(auBuf, state, cachedLens) {
     var list = splitAnnexBNals(auBuf);
     var keep = [];
     var sampleSize = 0;
     var isKey = false;
     var hasVcl = false;
+    var paramsChanged = false;
 
     for (var i = 0; i < list.length; i++) {
         var s = list[i][0];
@@ -683,13 +685,19 @@ function filterFrameNals(auBuf, state) {
         var nalType = auBuf[s] & 0x1f;
         if (nalType === 7) {
             var spsBuf = auBuf.slice(s, e);
-            if (!state.sps) state.sps = Buffer.from(spsBuf);
+            if (!state.sps || !state.sps.equals(spsBuf)) {
+                state.sps = Buffer.from(spsBuf);
+                paramsChanged = true;
+            }
             if (state.spsList) addUniqueParamSet(state.spsList, spsBuf, 31);
             continue;
         }
         if (nalType === 8) {
             var ppsBuf = auBuf.slice(s, e);
-            if (!state.pps) state.pps = Buffer.from(ppsBuf);
+            if (!state.pps || !state.pps.equals(ppsBuf)) {
+                state.pps = Buffer.from(ppsBuf);
+                paramsChanged = true;
+            }
             if (state.ppsList) addUniqueParamSet(state.ppsList, ppsBuf, 255);
             continue;
         }
@@ -699,14 +707,32 @@ function filterFrameNals(auBuf, state) {
         if (nalType === 5) {
             isKey = true;
             hasVcl = true;
-            keep.push(list[i]);
-            sampleSize += 4 + (e - s);
+            keep.push([s, e]);
         } else if (nalType >= 1 && nalType <= 4) {
             hasVcl = true;
-            keep.push(list[i]);
-            sampleSize += 4 + (e - s);
+            keep.push([s, e]);
         }
     }
+
+    if (paramsChanged && state.enableTrim && state.sps && state.pps) {
+        state.trimCtx = h264Cavlc.buildTrimContext(state.sps, state.pps);
+    }
+
+    var applyCache = !!(cachedLens && (!state.requireKeyFirst || isKey));
+    var shouldTrim = !!(state.enableTrim && state.trimCtx && (!state.requireKeyFirst || isKey));
+    for (var k = 0; k < keep.length; k++) {
+        var ks = keep[k][0];
+        var ke = keep[k][1];
+        if (applyCache && k < cachedLens.length && cachedLens[k] > 0 && ks + cachedLens[k] <= ke) {
+            ke = ks + cachedLens[k];
+            keep[k][1] = ke;
+        } else if (shouldTrim && auBuf[ke - 1] === 0xff) {
+            ke = h264Cavlc.findExactSliceEnd(auBuf, ks, ke, state.trimCtx);
+            keep[k][1] = ke;
+        }
+        sampleSize += 4 + (ke - ks);
+    }
+
     return { keep: keep, sampleSize: sampleSize, isKey: isKey, hasVcl: hasVcl };
 }
 
@@ -764,9 +790,18 @@ function remuxTsToMp4(srcPath, destPath, opts) {
         return Promise.reject(err);
     }
 
-    // Pass 1: index frame sizes, timestamps, keyframes, and SPS/PPS using < 5 MB RAM.
-    var p1State = { sps: null, pps: null, spsList: [], ppsList: [] };
+    // Pass 1: index frame sizes, timestamps, keyframes, exact trimmed slice lengths, and SPS/PPS (< 5 MB RAM).
+    var p1State = {
+        sps: null,
+        pps: null,
+        spsList: [],
+        ppsList: [],
+        enableTrim: true,
+        requireKeyFirst: true,
+        trimCtx: null
+    };
     var sizes = [];
+    var frameNalLens = [];
     var ptsList = [];
     var dtsList = [];
     var keys = [];
@@ -787,13 +822,19 @@ function remuxTsToMp4(srcPath, destPath, opts) {
         if (sizes.length >= MAX_FRAMES) {
             throw new Error('Video has too many frames.');
         }
-        var f = filterFrameNals(auBuf, p1State);
+        var f = filterFrameNals(auBuf, p1State, null);
         if (!f.hasVcl || f.sampleSize === 0) return;
         if (!p1State.sps || !p1State.pps) return;
         if (sizes.length === 0 && !f.isKey) return; // start cleanly on IDR keyframe
 
+        p1State.requireKeyFirst = false;
         var idx = sizes.length;
         sizes.push(f.sampleSize);
+        var nalLens = new Array(f.keep.length);
+        for (var nl = 0; nl < f.keep.length; nl++) {
+            nalLens[nl] = f.keep[nl][1] - f.keep[nl][0];
+        }
+        frameNalLens.push(nalLens);
         ptsList.push(pts);
         dtsList.push(dts);
         if (f.isKey) keys.push(idx);
@@ -883,7 +924,7 @@ function remuxTsToMp4(srcPath, destPath, opts) {
         fs.writeSync(outFd, mdatHeader, 0, mdatHeader.length);
 
         // Pass 2: stream AVCC NAL units directly into mdat via a bounded write buffer.
-        var p2State = { sps: null, pps: null };
+        var p2State = { sps: null, pps: null, requireKeyFirst: true };
         var frameIdx = 0;
         var writtenMdat = 0;
         var outChunks = [];
@@ -909,11 +950,12 @@ function remuxTsToMp4(srcPath, destPath, opts) {
             shouldCancel: opts.shouldCancel,
             onFraction: function (frac) { reportPct(45 + frac * 54); }
         }, function (auBuf) {
-            var f = filterFrameNals(auBuf, p2State);
+            var f = filterFrameNals(auBuf, p2State, frameNalLens[frameIdx]);
             if (!f.hasVcl || f.sampleSize === 0) return;
             if (!p2State.sps || !p2State.pps) return;
             if (frameIdx === 0 && !f.isKey) return;
             if (frameIdx >= sizes.length) return;
+            p2State.requireKeyFirst = false;
 
             var sampleBuf = Buffer.allocUnsafe(f.sampleSize);
             var at = 0;
