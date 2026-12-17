@@ -1081,6 +1081,118 @@ test('h264_cavlc + ts_remux: trims BMW 0xFF TS stuffing exactly while preserving
     });
 });
 
+test('ui_controller: phone decline stays visible despite stale state & Cancel always resets cleanly', function () {
+    var root = makeTempDir('ds-cancel-rec-');
+    var tmpDir = makeTempDir('ds-cancel-tmp-');
+    var c1 = path.join(root, '03.10.2025_11_52_49_Event');
+    fs.mkdirSync(c1);
+    fs.writeFileSync(path.join(c1, '20251003_115249(20sec)_DriveRecorder_Event_all_cameras.ts'), buildSyntheticH264Ts());
+    fs.writeFileSync(path.join(c1, '20251003_115249(20sec)_DriveRecorder_Event_all_cameras.jpg'), Buffer.from([0xff, 0xd8, 0xff]));
+
+    var ui = createFakeUi();
+    var activeClient = null;
+    var cancelReplyState = { activeTransfer: null };
+    var cancelCalls = 0;
+
+    function MockCancelClient() {
+        EventEmitter.call(this);
+        this.connected = false;
+        activeClient = this;
+    }
+    MockCancelClient.prototype = Object.create(EventEmitter.prototype);
+    MockCancelClient.prototype.start = function () {
+        var self = this;
+        this.connected = true;
+        setImmediate(function () { self.emit('connected'); });
+    };
+    MockCancelClient.prototype.startSharing = function () {
+        return Promise.resolve({
+            ok: true,
+            state: { active: true, peers: [{ id: 'P1', alias: 'My iPhone', deviceModel: 'iPhone' }] }
+        });
+    };
+    MockCancelClient.prototype.sendFile = function () {
+        return Promise.resolve({ ok: true });
+    };
+    MockCancelClient.prototype.cancelTransfer = function () {
+        cancelCalls++;
+        return Promise.resolve({ ok: true, state: cancelReplyState });
+    };
+    MockCancelClient.prototype.close = function () { this.connected = false; };
+
+    var ctrl = new uiMod.DashcamUIController({
+        ui: ui,
+        settings: createFakeSettings({ remuxMp4: false }),
+        player: null,
+        localsend: {
+            isAvailable: function () { return Promise.resolve(true); },
+            LocalSendClient: MockCancelClient
+        },
+        scanOpts: { stockDir: root, keptDir: '' },
+        tmpDir: tmpDir
+    });
+    ctrl.init();
+
+    // 1. Open Send screen and tap iPhone -> phone declines -> stale activeTransfer state must NOT overwrite decline!
+    return ui.click('REC_0').then(function () {
+        return ui.click('BTN_DET_SEND');
+    }).then(function () {
+        return new Promise(function (r) { setTimeout(r, 30); });
+    }).then(function () {
+        return ui.click('SND_PEER_0');
+    }).then(function () {
+        assert.strictEqual(ui.visibleMap.BTN_SND_CANCEL, true);
+        activeClient.emit('transfer_done', {
+            transfer: { direction: 'out', state: 'error', error: 'Declined on receiving device', peerAlias: 'My iPhone' }
+        });
+        // Simulate an older daemon pushing a stale waiting state after transfer_done
+        activeClient.emit('state', {
+            active: true,
+            peers: [{ id: 'P1', alias: 'My iPhone', deviceModel: 'iPhone' }],
+            activeTransfer: { direction: 'out', state: 'waiting', peerAlias: 'My iPhone', percent: 0 }
+        });
+        assert.strictEqual(ui.textMap.SND_STATUS, 'Transfer was declined on the receiving device.');
+        assert.strictEqual(ui.visibleMap.BTN_SND_CANCEL, false);
+        assert.strictEqual(ui.enabledMap.SND_PEER_0, true);
+
+        // 2. Retry sending -> tap Cancel when daemon already has no activeTransfer -> resets cleanly!
+        cancelReplyState = { active: true, peers: [{ id: 'P1', alias: 'My iPhone', deviceModel: 'iPhone' }], activeTransfer: null };
+        return ui.click('SND_PEER_0');
+    }).then(function () {
+        assert.strictEqual(ui.visibleMap.BTN_SND_CANCEL, true);
+        return ui.click('BTN_SND_CANCEL');
+    }).then(function () {
+        assert.strictEqual(cancelCalls, 1);
+        assert.strictEqual(ui.textMap.SND_STATUS, 'Transfer cancelled.');
+        assert.strictEqual(ui.visibleMap.BTN_SND_CANCEL, false);
+        assert.strictEqual(ui.enabledMap.SND_PEER_0, true);
+
+        // 3. Retry sending -> tap Cancel while daemon is still aborting -> shows Cancelling... then resets on transfer_done
+        cancelReplyState = {
+            active: true,
+            peers: [{ id: 'P1', alias: 'My iPhone', deviceModel: 'iPhone' }],
+            activeTransfer: { direction: 'out', state: 'cancelled', peerAlias: 'My iPhone', percent: 0 }
+        };
+        return ui.click('SND_PEER_0');
+    }).then(function () {
+        return ui.click('BTN_SND_CANCEL');
+    }).then(function () {
+        assert.strictEqual(cancelCalls, 2);
+        assert.strictEqual(ui.textMap.SND_STATUS, 'Cancelling...');
+        activeClient.emit('transfer_done', {
+            transfer: { direction: 'out', state: 'cancelled', peerAlias: 'My iPhone' }
+        });
+        assert.strictEqual(ui.textMap.SND_STATUS, 'Transfer cancelled.');
+        assert.strictEqual(ui.visibleMap.BTN_SND_CANCEL, false);
+        rmrf(root);
+        rmrf(tmpDir);
+    }).catch(function (err) {
+        rmrf(root);
+        rmrf(tmpDir);
+        throw err;
+    });
+});
+
 /* ---------------- 6. Built Package Verification ---------------- */
 
 test('package: built .tgz has startUpGroups [929], toolbar PNGs, native playback XML, no oap-sdk', function () {

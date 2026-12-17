@@ -108,6 +108,7 @@ function DashcamUIController(opts) {
     this.sendPeerAlias = '';
     this.sendMessage = '';
     this.sendCancelRequested = false;
+    this._sendInFlight = false;
     this._activeStagingPaths = [];
     this._lastSentClips = [];
     this._lastSentPeerAlias = '';
@@ -1017,6 +1018,7 @@ DashcamUIController.prototype.openSendWithTargets = function (mode, clips, singl
     this.sendPeerAlias = '';
     this.sendMessage = 'Checking wireless sharing...';
     this.sendCancelRequested = false;
+    this._sendInFlight = false;
     this._seqQueue = null;
 
     this.renderSendScreen();
@@ -1086,32 +1088,41 @@ DashcamUIController.prototype._startLocalSendClient = function () {
     client.on('state', function (st) {
         if (self.lsClient !== client) return;
         self.lsState = st;
-        if (st && st.activeTransfer && st.activeTransfer.direction === 'out') {
-            var tr = st.activeTransfer;
-            self.sendPhase = 'sending';
-            self.sendPercent = Number(tr.percent) || 0;
-            self.sendPeerAlias = tr.peerAlias || self.sendPeerAlias;
-            var alias = self.sendPeerAlias || 'device';
-            if (self._seqQueue) {
-                var qi = self._seqQueue.index + 1;
-                var qt = self._seqQueue.specs.length;
-                if (tr.state === 'waiting') {
-                    self.sendMessage = 'Waiting for ' + alias + ' to accept (' + qi + ' of ' + qt + ')...';
+        var outTr = (st && st.activeTransfer && st.activeTransfer.direction === 'out')
+            ? st.activeTransfer
+            : null;
+        if (self._sendInFlight) {
+            if (outTr) {
+                self.sendPhase = 'sending';
+                self.sendPercent = Number(outTr.percent) || 0;
+                self.sendPeerAlias = outTr.peerAlias || self.sendPeerAlias;
+                var alias = self.sendPeerAlias || 'device';
+                if (self.sendCancelRequested || outTr.state === 'cancelled') {
+                    self.sendMessage = 'Cancelling...';
+                } else if (self._seqQueue) {
+                    var qi = self._seqQueue.index + 1;
+                    var qt = self._seqQueue.specs.length;
+                    if (outTr.state === 'waiting') {
+                        self.sendMessage = 'Waiting for ' + alias + ' to accept (' + qi + ' of ' + qt + ')...';
+                    } else {
+                        self.sendMessage = 'Sending ' + qi + ' of ' + qt + ' to ' + alias + '... ' + self.sendPercent + '%';
+                    }
                 } else {
-                    self.sendMessage = 'Sending ' + qi + ' of ' + qt + ' to ' + alias + '... ' + self.sendPercent + '%';
+                    var fTotal = Number(outTr.filesTotal) || self.sendTargetFiles.length || 1;
+                    var fDone = Number(outTr.filesDone) || 0;
+                    if (outTr.state === 'waiting') {
+                        self.sendMessage = fTotal > 1
+                            ? 'Waiting for ' + alias + ' to accept ' + fTotal + ' videos...'
+                            : 'Waiting for ' + alias + ' to accept...';
+                    } else {
+                        self.sendMessage = fTotal > 1
+                            ? 'Sending ' + Math.min(fDone + 1, fTotal) + ' of ' + fTotal + ' to ' + alias + '... ' + self.sendPercent + '%'
+                            : 'Sending to ' + alias + '... ' + self.sendPercent + '%';
+                    }
                 }
-            } else {
-                var fTotal = Number(tr.filesTotal) || self.sendTargetFiles.length || 1;
-                var fDone = Number(tr.filesDone) || 0;
-                if (tr.state === 'waiting') {
-                    self.sendMessage = fTotal > 1
-                        ? 'Waiting for ' + alias + ' to accept ' + fTotal + ' videos...'
-                        : 'Waiting for ' + alias + ' to accept...';
-                } else {
-                    self.sendMessage = fTotal > 1
-                        ? 'Sending ' + Math.min(fDone + 1, fTotal) + ' of ' + fTotal + ' to ' + alias + '... ' + self.sendPercent + '%'
-                        : 'Sending to ' + alias + '... ' + self.sendPercent + '%';
-                }
+            } else if (self.sendCancelRequested && self.sendPhase === 'sending') {
+                self._finishLocalCancel();
+                return;
             }
         }
         if (self.sendOpen) self.renderSendScreen();
@@ -1121,6 +1132,7 @@ DashcamUIController.prototype._startLocalSendClient = function () {
         if (self.lsClient !== client) return;
         var tr = ev && ev.transfer;
         if (!tr || tr.direction !== 'out') return;
+        if (!self._sendInFlight) return;
 
         // Handle sequential fallback queue when an older LocalSend daemon lacks send_multiple_files.
         if (self._seqQueue) {
@@ -1140,6 +1152,7 @@ DashcamUIController.prototype._startLocalSendClient = function () {
                     mimeType: nextSpec.mimeType
                 }).catch(function (err) {
                     self._seqQueue = null;
+                    self._sendInFlight = false;
                     self._cleanupStagingFiles();
                     if (!self.sendOpen) return;
                     self.log.warn('Sequential fallback sendFile failed: ' + (err && err.message || err));
@@ -1152,6 +1165,7 @@ DashcamUIController.prototype._startLocalSendClient = function () {
             self._seqQueue = null;
         }
 
+        self._sendInFlight = false;
         self._cleanupStagingFiles();
         self.sendPhase = 'idle';
         self.sendPercent = 0;
@@ -1174,8 +1188,10 @@ DashcamUIController.prototype._startLocalSendClient = function () {
             self.renderClipDetail();
             self.renderSelectClips();
             self.renderSendScreen();
-            self.openSendDonePopup();
-        } else if (tr.state === 'cancelled') {
+            if (self.sendOpen) {
+                self.openSendDonePopup();
+            }
+        } else if (tr.state === 'cancelled' || self.sendCancelRequested) {
             self.sendMessage = 'Transfer cancelled.';
             self.renderSendScreen();
         } else {
@@ -1186,9 +1202,27 @@ DashcamUIController.prototype._startLocalSendClient = function () {
         }
     });
 
+    client.on('disconnected', function () {
+        if (self.lsClient !== client || !self.sendOpen) return;
+        if (self._sendInFlight || self.sendPhase === 'sending') {
+            self._sendInFlight = false;
+            self._seqQueue = null;
+            self._cleanupStagingFiles();
+            self.sendPhase = self.sendCancelRequested ? 'idle' : 'error';
+            self.sendPercent = 0;
+            self.sendMessage = self.sendCancelRequested
+                ? 'Transfer cancelled.'
+                : 'Connection to wireless sharing was interrupted. Please try again.';
+            self.renderSendScreen();
+        }
+    });
+
     client.on('socketError', function (err) {
         if (self.lsClient !== client || !self.sendOpen) return;
         self.log.warn('LocalSend socket error: ' + (err && err.message || err));
+        self._sendInFlight = false;
+        self._seqQueue = null;
+        self._cleanupStagingFiles();
         self.sendPhase = 'error';
         self.sendMessage = friendlySendError(err);
         self.renderSendScreen();
@@ -1217,6 +1251,7 @@ DashcamUIController.prototype._cleanupStagingFiles = function () {
 DashcamUIController.prototype.closeSendSession = function () {
     this.sendOpen = false;
     this.sendCancelRequested = true;
+    this._sendInFlight = false;
     this.sendPhase = 'idle';
     this._seqQueue = null;
     if (this.lsClient) {
@@ -1325,12 +1360,12 @@ DashcamUIController.prototype.onRefreshPeers = function () {
 };
 
 DashcamUIController.prototype._startSequentialFallback = function (peer, stagedSpecs) {
-    var self = this;
     this._seqQueue = {
         peerId: peer.id,
         specs: stagedSpecs,
         index: 0
     };
+    this._sendInFlight = true;
     this.sendPhase = 'sending';
     this.sendPercent = 0;
     this.sendMessage = 'Waiting for ' + this.sendPeerAlias + ' to accept (1 of ' + stagedSpecs.length + ')...';
@@ -1429,6 +1464,7 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
             self._cleanupStagingFiles();
             return;
         }
+        self._sendInFlight = true;
         self.sendPhase = 'sending';
         self.sendPercent = 0;
         self.sendMessage = stagedSpecs.length > 1
@@ -1457,6 +1493,7 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
         return self._startSequentialFallback(peer, stagedSpecs);
     }).catch(function (err) {
         self._seqQueue = null;
+        self._sendInFlight = false;
         self._cleanupStagingFiles();
         if (!self.sendOpen) return;
         if (!self.sendCancelRequested) {
@@ -1468,16 +1505,45 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
     });
 };
 
+DashcamUIController.prototype._finishLocalCancel = function () {
+    this._sendInFlight = false;
+    this._seqQueue = null;
+    this._cleanupStagingFiles();
+    this.sendPhase = 'idle';
+    this.sendPercent = 0;
+    this.sendMessage = 'Transfer cancelled.';
+    if (this.sendOpen) this.renderSendScreen();
+};
+
 DashcamUIController.prototype.onCancelSend = function () {
+    var self = this;
     this.sendCancelRequested = true;
     this._seqQueue = null;
-    if (this.sendPhase === 'sending' && this.lsClient) {
-        this.lsClient.cancelTransfer().catch(function () {});
-    }
     if (this.sendPhase === 'preparing') {
         this.sendMessage = 'Cancelling...';
         this.renderSendScreen();
+        return Promise.resolve();
     }
+    if (this.sendPhase === 'sending') {
+        this.sendMessage = 'Cancelling...';
+        this.renderSendScreen();
+        if (!this.lsClient || typeof this.lsClient.cancelTransfer !== 'function') {
+            this._finishLocalCancel();
+            return Promise.resolve();
+        }
+        return this.lsClient.cancelTransfer().then(function (resp) {
+            if (!self.sendOpen || self.sendPhase !== 'sending') return;
+            var hasActive = !!(resp && resp.state && resp.state.activeTransfer);
+            if (!hasActive) {
+                self._finishLocalCancel();
+            }
+        }).catch(function () {
+            if (self.sendOpen && self.sendPhase === 'sending') {
+                self._finishLocalCancel();
+            }
+        });
+    }
+    return Promise.resolve();
 };
 
 DashcamUIController.prototype.openSendDonePopup = function () {
