@@ -41,11 +41,17 @@ function peerSubtitle(peer) {
 }
 
 function friendlySendError(err) {
+    if (err && err.status === 409) {
+        return 'Another transfer is in progress. Wait for it to finish and try again.';
+    }
     var raw = err && err.message ? String(err.message) : String(err || '');
     if (!raw) return 'Could not send video. Please try again.';
     if (/Cancelled/i.test(raw)) return 'Transfer cancelled.';
     if (/CarPlay|Wi-Fi|wifi/i.test(raw)) return 'Connect your phone to CarPlay or car Wi-Fi first.';
     if (/Declined/i.test(raw)) return 'Transfer was declined on the receiving device.';
+    if (/currently in progress|another transfer/i.test(raw)) {
+        return 'Another transfer is in progress. Wait for it to finish and try again.';
+    }
     if (/busy/i.test(raw)) return 'The receiving device is busy with another transfer.';
     if (/PIN/i.test(raw)) return 'The receiving device requires a PIN.';
     if (/no longer available/i.test(raw)) return 'Device is no longer nearby. Refresh and try again.';
@@ -1006,6 +1012,11 @@ DashcamUIController.prototype.openSendScreen = function () {
 
 DashcamUIController.prototype.openSendWithTargets = function (mode, clips, singleVideoIdx) {
     var self = this;
+    if (this._sendInFlight && this.lsClient) {
+        this.sendOpen = true;
+        this.renderSendScreen();
+        return this.ui.open('SEND_SCREEN');
+    }
     var files = this._buildTargetFiles(clips, singleVideoIdx);
     if (files.length === 0) return Promise.resolve();
 
@@ -1069,16 +1080,20 @@ DashcamUIController.prototype._startLocalSendClient = function () {
         self.sendMessage = 'Searching for nearby devices...';
         self.renderSendScreen();
         var leaseSec = self.sendTargetFiles.length > 1 ? 600 : 180;
-        client.startSharing(leaseSec, 'oneshot').then(function (resp) {
+        client.startDiscovery(leaseSec).then(function (resp) {
             if (self.lsClient !== client || !self.sendOpen) return;
             if (resp && resp.state) self.lsState = resp.state;
-            self.sendMessage = self.sendTargetFiles.length > 1
-                ? 'Select a device below to send ' + self.sendTargetFiles.length + ' videos.'
-                : 'Select a device below to send this video.';
+            if (self.lsState && self.lsState.busy) {
+                self.sendMessage = 'Another transfer is in progress. Wait for it to finish and try again.';
+            } else {
+                self.sendMessage = self.sendTargetFiles.length > 1
+                    ? 'Select a device below to send ' + self.sendTargetFiles.length + ' videos.'
+                    : 'Select a device below to send this video.';
+            }
             self.renderSendScreen();
         }).catch(function (err) {
             if (self.lsClient !== client || !self.sendOpen) return;
-            self.log.warn('LocalSend startSharing failed: ' + (err && err.message || err));
+            self.log.warn('LocalSend startDiscovery failed: ' + (err && err.message || err));
             self.sendPhase = 'error';
             self.sendMessage = friendlySendError(err);
             self.renderSendScreen();
@@ -1146,7 +1161,7 @@ DashcamUIController.prototype._startLocalSendClient = function () {
                 self.sendPercent = 0;
                 self.sendMessage = 'Waiting for ' + (self.sendPeerAlias || 'device') +
                     ' to accept (' + (q.index + 1) + ' of ' + q.specs.length + ')...';
-                self.renderSendScreen();
+                if (self.sendOpen) self.renderSendScreen();
                 client.sendFile(q.peerId, nextSpec.path, {
                     title: nextSpec.title,
                     mimeType: nextSpec.mimeType
@@ -1154,7 +1169,10 @@ DashcamUIController.prototype._startLocalSendClient = function () {
                     self._seqQueue = null;
                     self._sendInFlight = false;
                     self._cleanupStagingFiles();
-                    if (!self.sendOpen) return;
+                    if (!self.sendOpen) {
+                        self.closeSendSession(true);
+                        return;
+                    }
                     self.log.warn('Sequential fallback sendFile failed: ' + (err && err.message || err));
                     self.sendPhase = self.sendCancelRequested ? 'idle' : 'error';
                     self.sendMessage = self.sendCancelRequested ? 'Transfer cancelled.' : friendlySendError(err);
@@ -1187,23 +1205,31 @@ DashcamUIController.prototype._startLocalSendClient = function () {
             self.renderMain();
             self.renderClipDetail();
             self.renderSelectClips();
-            self.renderSendScreen();
             if (self.sendOpen) {
+                self.renderSendScreen();
                 self.openSendDonePopup();
+            } else {
+                self.closeSendSession(true);
             }
         } else if (tr.state === 'cancelled' || self.sendCancelRequested) {
             self.sendMessage = 'Transfer cancelled.';
-            self.renderSendScreen();
+            if (self.sendOpen) self.renderSendScreen();
+            else self.closeSendSession(true);
         } else {
             self.log.warn('LocalSend transfer failed: ' + (tr.error || 'unknown'));
             self.sendPhase = 'error';
             self.sendMessage = friendlySendError(tr.error || 'Transfer failed.');
-            self.renderSendScreen();
+            if (self.sendOpen) self.renderSendScreen();
+            else self.closeSendSession(true);
         }
     });
 
     client.on('disconnected', function () {
-        if (self.lsClient !== client || !self.sendOpen) return;
+        if (self.lsClient !== client) return;
+        if (!self.sendOpen) {
+            self.closeSendSession(true);
+            return;
+        }
         if (self._sendInFlight || self.sendPhase === 'sending') {
             self._sendInFlight = false;
             self._seqQueue = null;
@@ -1218,8 +1244,12 @@ DashcamUIController.prototype._startLocalSendClient = function () {
     });
 
     client.on('socketError', function (err) {
-        if (self.lsClient !== client || !self.sendOpen) return;
+        if (self.lsClient !== client) return;
         self.log.warn('LocalSend socket error: ' + (err && err.message || err));
+        if (!self.sendOpen) {
+            self.closeSendSession(true);
+            return;
+        }
         self._sendInFlight = false;
         self._seqQueue = null;
         self._cleanupStagingFiles();
@@ -1248,15 +1278,32 @@ DashcamUIController.prototype._cleanupStagingFiles = function () {
     }
 };
 
-DashcamUIController.prototype.closeSendSession = function () {
+DashcamUIController.prototype.closeSendSession = function (forceAbort) {
     this.sendOpen = false;
+    if (this._sendInFlight && !forceAbort) {
+        // Active upload is underway: release discovery lease and let transfer_done finish in background.
+        if (this.lsClient && typeof this.lsClient.stopDiscovery === 'function') {
+            this.lsClient.stopDiscovery().catch(function () {});
+        }
+        return;
+    }
     this.sendCancelRequested = true;
+    var wasSending = this._sendInFlight;
     this._sendInFlight = false;
     this.sendPhase = 'idle';
     this._seqQueue = null;
     if (this.lsClient) {
-        try { this.lsClient.close(); } catch (e) {}
+        var cl = this.lsClient;
         this.lsClient = null;
+        try {
+            if (wasSending && typeof cl.cancelTransfer === 'function') {
+                cl.cancelTransfer().catch(function () {});
+            }
+            if (typeof cl.stopDiscovery === 'function') {
+                cl.stopDiscovery().catch(function () {});
+            }
+        } catch (e) {}
+        try { cl.close(); } catch (e) {}
     }
     this.lsState = null;
     this._cleanupStagingFiles();
@@ -1287,7 +1334,12 @@ DashcamUIController.prototype.renderSendScreen = function () {
     ui.text('SND_STATUS', this.sendMessage || 'Ready');
 
     var busy = this.sendPhase === 'preparing' || this.sendPhase === 'sending';
+    var otherAppBusy = !!(this.lsState && this.lsState.busy && !this._sendInFlight);
     ui.visible('BTN_SND_CANCEL', busy);
+
+    if (otherAppBusy && this.sendPhase === 'idle') {
+        ui.text('SND_STATUS', 'Another transfer is in progress. Wait for it to finish and try again.');
+    }
 
     var peers = (this.lsState && Array.isArray(this.lsState.peers)) ? this.lsState.peers : [];
     var showPeers = this.lsAvailable === true;
@@ -1316,7 +1368,7 @@ DashcamUIController.prototype.renderSendScreen = function () {
                 Text1stRow: peer.alias || peer.ip || 'Device',
                 Text2ndRow: peerSubtitle(peer)
             });
-            ui.enabled(slot, !busy);
+            ui.enabled(slot, !busy && !otherAppBusy);
             ui.visible(slot, true);
         } else {
             ui.visible(slot, false);
@@ -1379,6 +1431,11 @@ DashcamUIController.prototype._startSequentialFallback = function (peer, stagedS
 
 DashcamUIController.prototype.onPeerClick = function (peerIdx) {
     if (this.sendPhase === 'preparing' || this.sendPhase === 'sending') return Promise.resolve();
+    if (this.lsState && this.lsState.busy) {
+        this.sendMessage = 'Another transfer is in progress. Wait for it to finish and try again.';
+        this.renderSendScreen();
+        return Promise.resolve();
+    }
     var peers = (this.lsState && Array.isArray(this.lsState.peers)) ? this.lsState.peers : [];
     if (peerIdx < 0 || peerIdx >= peers.length) return Promise.resolve();
 
@@ -1585,7 +1642,7 @@ DashcamUIController.prototype.onDeleteAfterSend = function () {
         var res = recordings.deleteAllRecordings(clips, self.scanOpts);
         self.selectedIds = Object.create(null);
         self.refreshRecordings();
-        self.closeSendSession();
+        self.closeSendSession(true);
         if (res.failed > 0) {
             return self.ui.open('MAIN').then(function () {
                 return self.showStatusPopup(
@@ -1624,7 +1681,7 @@ DashcamUIController.prototype.confirmDeleteCurrent = function () {
         }
         self.refreshRecordings();
         if (origin === 'done') {
-            self.closeSendSession();
+            self.closeSendSession(true);
         }
         return self.ui.open('MAIN');
     });
@@ -1731,11 +1788,11 @@ DashcamUIController.prototype.showStatusPopup = function (title, body) {
 
 DashcamUIController.prototype.onVehicleSleep = function () {
     this.stopPlayback();
-    this.closeSendSession();
+    this.closeSendSession(true);
 };
 
 DashcamUIController.prototype.shutdown = function () {
-    this.closeSendSession();
+    this.closeSendSession(true);
     if (this.player && typeof this.player.shutdown === 'function') {
         return this.player.shutdown();
     }

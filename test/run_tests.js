@@ -542,12 +542,16 @@ test('ui_controller: browse, thumbnail preview, play, send MP4 + cleanup + delet
         this.connected = true;
         setImmediate(function () { self.emit('connected'); });
     };
-    MockLocalSendClient.prototype.startSharing = function () {
+    MockLocalSendClient.prototype.startDiscovery = function () {
         var st = {
             active: true,
+            discovering: true,
             peers: [{ id: 'PEER1', alias: 'Chyiz iPhone', deviceModel: 'iPhone', trusted: true }]
         };
         return Promise.resolve({ ok: true, state: st });
+    };
+    MockLocalSendClient.prototype.stopDiscovery = function () {
+        return Promise.resolve({ ok: true });
     };
     MockLocalSendClient.prototype.sendFile = function (peerId, fp, meta) {
         sentCalls.push({ peerId: peerId, path: fp, meta: meta, exists: fs.existsSync(fp) });
@@ -699,11 +703,14 @@ test('ui_controller: Send All uses sendMultipleFiles batch and 1-tap Delete All 
         this.connected = true;
         setImmediate(function () { self.emit('connected'); });
     };
-    MockBatchClient.prototype.startSharing = function () {
+    MockBatchClient.prototype.startDiscovery = function () {
         return Promise.resolve({
             ok: true,
-            state: { active: true, peers: [{ id: 'P1', alias: 'My iPhone', deviceModel: 'iPhone' }] }
+            state: { active: true, discovering: true, peers: [{ id: 'P1', alias: 'My iPhone', deviceModel: 'iPhone' }] }
         });
+    };
+    MockBatchClient.prototype.stopDiscovery = function () {
+        return Promise.resolve({ ok: true });
     };
     MockBatchClient.prototype.sendMultipleFiles = function (peerId, files) {
         batchCalls.push({
@@ -794,11 +801,14 @@ test('ui_controller: multi-select picks subset, falls back to sequential sendFil
         this.connected = true;
         setImmediate(function () { self.emit('connected'); });
     };
-    MockLegacyClient.prototype.startSharing = function () {
+    MockLegacyClient.prototype.startDiscovery = function () {
         return Promise.resolve({
             ok: true,
-            state: { active: true, peers: [{ id: 'P1', alias: 'Legacy Phone', deviceModel: 'iPhone' }] }
+            state: { active: true, discovering: true, peers: [{ id: 'P1', alias: 'Legacy Phone', deviceModel: 'iPhone' }] }
         });
+    };
+    MockLegacyClient.prototype.stopDiscovery = function () {
+        return Promise.resolve({ ok: true });
     };
     MockLegacyClient.prototype.sendMultipleFiles = function () {
         return Promise.reject(new Error('unknown operation: send_multiple_files'));
@@ -1105,11 +1115,14 @@ test('ui_controller: phone decline stays visible despite stale state & Cancel al
         this.connected = true;
         setImmediate(function () { self.emit('connected'); });
     };
-    MockCancelClient.prototype.startSharing = function () {
+    MockCancelClient.prototype.startDiscovery = function () {
         return Promise.resolve({
             ok: true,
-            state: { active: true, peers: [{ id: 'P1', alias: 'My iPhone', deviceModel: 'iPhone' }] }
+            state: { active: true, discovering: true, peers: [{ id: 'P1', alias: 'My iPhone', deviceModel: 'iPhone' }] }
         });
+    };
+    MockCancelClient.prototype.stopDiscovery = function () {
+        return Promise.resolve({ ok: true });
     };
     MockCancelClient.prototype.sendFile = function () {
         return Promise.resolve({ ok: true });
@@ -1184,6 +1197,108 @@ test('ui_controller: phone decline stays visible despite stale state & Cancel al
         });
         assert.strictEqual(ui.textMap.SND_STATUS, 'Transfer cancelled.');
         assert.strictEqual(ui.visibleMap.BTN_SND_CANCEL, false);
+        rmrf(root);
+        rmrf(tmpDir);
+    }).catch(function (err) {
+        rmrf(root);
+        rmrf(tmpDir);
+        throw err;
+    });
+});
+
+test('ui_controller: background send continuation finishes without popup & 409 busy lockout shows friendly guidance', function () {
+    var root = makeTempDir('ds-bg-rec-');
+    var tmpDir = makeTempDir('ds-bg-tmp-');
+    var c1 = path.join(root, '03.10.2025_11_52_49_Event');
+    fs.mkdirSync(c1);
+    fs.writeFileSync(path.join(c1, '20251003_115249(20sec)_DriveRecorder_Event_all_cameras.ts'), buildSyntheticH264Ts());
+
+    var ui = createFakeUi();
+    var activeClient = null;
+    var stopDiscCalls = 0;
+    var closedCount = 0;
+    var stagedPath = '';
+    var failWith409 = true;
+
+    function MockBgClient() {
+        EventEmitter.call(this);
+        this.connected = false;
+        activeClient = this;
+    }
+    MockBgClient.prototype = Object.create(EventEmitter.prototype);
+    MockBgClient.prototype.start = function () {
+        var self = this;
+        this.connected = true;
+        setImmediate(function () { self.emit('connected'); });
+    };
+    MockBgClient.prototype.startDiscovery = function () {
+        return Promise.resolve({
+            ok: true,
+            state: { active: true, discovering: true, busy: false, peers: [{ id: 'P1', alias: 'My iPhone', deviceModel: 'iPhone' }] }
+        });
+    };
+    MockBgClient.prototype.stopDiscovery = function () {
+        stopDiscCalls++;
+        return Promise.resolve({ ok: true });
+    };
+    MockBgClient.prototype.sendFile = function (_peerId, fp) {
+        if (failWith409) {
+            failWith409 = false;
+            var err = new Error('Another transfer is currently in progress');
+            err.status = 409;
+            return Promise.reject(err);
+        }
+        stagedPath = fp;
+        return Promise.resolve({ ok: true });
+    };
+    MockBgClient.prototype.close = function () {
+        closedCount++;
+        this.connected = false;
+    };
+
+    var ctrl = new uiMod.DashcamUIController({
+        ui: ui,
+        settings: createFakeSettings({ remuxMp4: false }),
+        player: null,
+        localsend: {
+            isAvailable: function () { return Promise.resolve(true); },
+            LocalSendClient: MockBgClient
+        },
+        scanOpts: { stockDir: root, keptDir: '' },
+        tmpDir: tmpDir
+    });
+    ctrl.init();
+
+    return ui.click('REC_0').then(function () {
+        return ui.click('BTN_DET_SEND');
+    }).then(function () {
+        return new Promise(function (r) { setTimeout(r, 30); });
+    }).then(function () {
+        // 1. 409 conflict displays friendly busy guidance and cleans up staging file
+        return ui.click('SND_PEER_0');
+    }).then(function () {
+        assert.strictEqual(ui.textMap.SND_STATUS, 'Another transfer is in progress. Wait for it to finish and try again.');
+
+        // 2. Retry succeeds -> user leaves SEND_SCREEN (e.g. switches to Navigation) while upload is in flight!
+        return ui.click('SND_PEER_0');
+    }).then(function () {
+        assert(stagedPath && fs.existsSync(stagedPath), 'staged file must exist during upload');
+        var opensBeforeBg = ui.openStates.length;
+        ui.emitVisible('SEND_SCREEN', false);
+
+        // Discovery lease released, but client stays open and staged file remains on disk while uploading!
+        assert.strictEqual(stopDiscCalls, 1);
+        assert.strictEqual(closedCount, 0);
+        assert.strictEqual(fs.existsSync(stagedPath), true);
+
+        // Background transfer completes -> cleans staged file, marks clip Sent, closes client, NO popup over Navigation!
+        activeClient.emit('transfer_done', {
+            transfer: { direction: 'out', state: 'done', peerAlias: 'My iPhone' }
+        });
+        assert.strictEqual(fs.existsSync(stagedPath), false);
+        assert.strictEqual(closedCount, 1);
+        assert.strictEqual(ui.openStates.length, opensBeforeBg, 'must not open SEND_DONE_POPUP while backgrounded');
+        assert(/Sent/.test(ui.cellsMap.REC_0.Text2ndRow), 'recording marked Sent after background completion');
         rmrf(root);
         rmrf(tmpDir);
     }).catch(function (err) {
