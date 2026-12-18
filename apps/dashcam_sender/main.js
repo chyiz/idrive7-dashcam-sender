@@ -7,6 +7,7 @@
  *
  * Strict Node 8.16.2 (ES2017): no optional chaining, no ??, no object spread.
  */
+var path = require('path');
 var mgu = require('./kit/mgu');
 var localsend = require('./mgu_localsend_client');
 var NativeVideoPlayer = require('./player').NativeVideoPlayer;
@@ -46,8 +47,9 @@ mgu.run({
             settings: settings,
             player: player,
             localsend: localsend,
+            tmpDir: ctx.dataDir ? path.join(ctx.dataDir, 'tmp') : '/tmp',
             log: log,
-            version: (ctx.spec && ctx.spec.version) || '0.1.0'
+            version: (ctx.spec && ctx.spec.version) || '0.1.3'
         });
 
         ctrl.init();

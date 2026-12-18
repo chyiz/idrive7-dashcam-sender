@@ -22,6 +22,26 @@ var tsRemux = require('./ts_remux');
 
 var PAGE_SIZE = 10;
 var PEER_SLOTS = 5;
+var MIN_LOCALSEND_VERSION = '0.2.4';
+
+function mkdirpSync(dir) {
+    var target = path.resolve(dir);
+    var missing = [];
+    var cur = target;
+    while (!fs.existsSync(cur)) {
+        missing.push(cur);
+        var parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+    }
+    for (var i = missing.length - 1; i >= 0; i--) {
+        try {
+            fs.mkdirSync(missing[i], 488); // 0o750
+        } catch (err) {
+            if (!err || err.code !== 'EEXIST') throw err;
+        }
+    }
+}
 
 var GID_STREAM_VIDEO = 'gid://GID_DYNAMIC_ENT_USB_VIDEOPICTURE';
 var GID_ICON_PLAY = 'gid://GID_RHMI_VIDEORECORDER_PLAYBACK_CB_PLAY';
@@ -118,7 +138,6 @@ function DashcamUIController(opts) {
     this._activeStagingPaths = [];
     this._lastSentClips = [];
     this._lastSentPeerAlias = '';
-    this._seqQueue = null;
 
     // Pending delete context ('detail' | 'playback' | 'done')
     this._deleteOrigin = 'detail';
@@ -126,8 +145,8 @@ function DashcamUIController(opts) {
 }
 
 DashcamUIController.prototype.getRemuxEnabled = function () {
-    if (!this.settings || typeof this.settings.get !== 'function') return true;
-    return this.settings.get('remuxMp4') !== false;
+    if (!this.settings || typeof this.settings.get !== 'function') return false;
+    return this.settings.get('remuxMp4') === true;
 };
 
 DashcamUIController.prototype.getIncludeKept = function () {
@@ -332,7 +351,28 @@ DashcamUIController.prototype.init = function () {
         });
     }
 
+    this._sweepStaleStagingFiles();
     this.refreshRecordings();
+};
+
+DashcamUIController.prototype._sweepStaleStagingFiles = function () {
+    var uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+    var prefix = 'dashcam_sender_' + uid + '_';
+    var dirs = [this.tmpDir];
+    if (this.tmpDir !== '/tmp') dirs.push('/tmp');
+    for (var d = 0; d < dirs.length; d++) {
+        var dir = dirs[d];
+        if (!dir || !fs.existsSync(dir)) continue;
+        try {
+            var entries = fs.readdirSync(dir);
+            for (var i = 0; i < entries.length; i++) {
+                var name = entries[i];
+                if (name.indexOf(prefix) === 0 || (dir === this.tmpDir && name.indexOf('dashcam_sender_') === 0)) {
+                    try { fs.unlinkSync(path.join(dir, name)); } catch (e) {}
+                }
+            }
+        } catch (e) {}
+    }
 };
 
 DashcamUIController.prototype._registerNativeGids = function () {
@@ -767,8 +807,8 @@ DashcamUIController.prototype.renderClipDetail = function () {
     ui.cells('BTN_DET_SEND', 0, {
         Text1stRow: 'Send to Phone',
         Text2ndRow: this.getRemuxEnabled()
-            ? 'Converts to MP4 for iPhone and Android'
-            : 'Sends original .ts video file'
+            ? 'MP4 · Slower on iDrive, plays in iPhone Photos'
+            : 'Original (.ts) · Fast transfer'
     });
 
     if (rec.videos.length > 1 && vid) {
@@ -1030,7 +1070,6 @@ DashcamUIController.prototype.openSendWithTargets = function (mode, clips, singl
     this.sendMessage = 'Checking wireless sharing...';
     this.sendCancelRequested = false;
     this._sendInFlight = false;
-    this._seqQueue = null;
 
     this.renderSendScreen();
     return this.ui.open('SEND_SCREEN').then(function () {
@@ -1040,21 +1079,43 @@ DashcamUIController.prototype.openSendWithTargets = function (mode, clips, singl
 
 DashcamUIController.prototype._connectLocalSend = function () {
     var self = this;
-    if (!this.localsend || typeof this.localsend.isAvailable !== 'function') {
+    if (!this.localsend) {
         this.lsAvailable = false;
         this.sendMessage = 'Install MGU LocalSend Service from MGU Store to send videos.';
         this.renderSendScreen();
         return Promise.resolve();
     }
 
-    return this.localsend.isAvailable().then(function (ok) {
+    var probePromise;
+    if (typeof this.localsend.probeService === 'function') {
+        probePromise = this.localsend.probeService({ minVersion: MIN_LOCALSEND_VERSION });
+    } else if (typeof this.localsend.isAvailable === 'function') {
+        probePromise = this.localsend.isAvailable({ minVersion: MIN_LOCALSEND_VERSION }).then(function (ok) {
+            return { available: !!ok, version: '', compatible: !!ok };
+        });
+    } else {
+        this.lsAvailable = false;
+        this.sendMessage = 'Install MGU LocalSend Service from MGU Store to send videos.';
+        this.renderSendScreen();
+        return Promise.resolve();
+    }
+
+    return probePromise.then(function (info) {
         if (!self.sendOpen) return;
-        self.lsAvailable = !!ok;
-        if (!ok) {
+        if (!info || !info.available) {
+            self.lsAvailable = false;
             self.sendMessage = 'Install MGU LocalSend Service from MGU Store to send videos.';
             self.renderSendScreen();
             return;
         }
+        if (info.compatible === false) {
+            self.lsAvailable = false;
+            self.log.warn('LocalSend service v' + (info.version || 'unknown') + ' is older than required v' + MIN_LOCALSEND_VERSION);
+            self.sendMessage = 'Update MGU LocalSend Service in MGU Store to send videos.';
+            self.renderSendScreen();
+            return;
+        }
+        self.lsAvailable = true;
         self._startLocalSendClient();
     }).catch(function () {
         if (!self.sendOpen) return;
@@ -1114,14 +1175,6 @@ DashcamUIController.prototype._startLocalSendClient = function () {
                 var alias = self.sendPeerAlias || 'device';
                 if (self.sendCancelRequested || outTr.state === 'cancelled') {
                     self.sendMessage = 'Cancelling...';
-                } else if (self._seqQueue) {
-                    var qi = self._seqQueue.index + 1;
-                    var qt = self._seqQueue.specs.length;
-                    if (outTr.state === 'waiting') {
-                        self.sendMessage = 'Waiting for ' + alias + ' to accept (' + qi + ' of ' + qt + ')...';
-                    } else {
-                        self.sendMessage = 'Sending ' + qi + ' of ' + qt + ' to ' + alias + '... ' + self.sendPercent + '%';
-                    }
                 } else {
                     var fTotal = Number(outTr.filesTotal) || self.sendTargetFiles.length || 1;
                     var fDone = Number(outTr.filesDone) || 0;
@@ -1148,40 +1201,6 @@ DashcamUIController.prototype._startLocalSendClient = function () {
         var tr = ev && ev.transfer;
         if (!tr || tr.direction !== 'out') return;
         if (!self._sendInFlight) return;
-
-        // Handle sequential fallback queue when an older LocalSend daemon lacks send_multiple_files.
-        if (self._seqQueue) {
-            var q = self._seqQueue;
-            var finished = q.specs[q.index];
-            if (finished) self._unlinkOneStaging(finished.path);
-
-            if (tr.state === 'done' && !self.sendCancelRequested && q.index + 1 < q.specs.length) {
-                q.index++;
-                var nextSpec = q.specs[q.index];
-                self.sendPercent = 0;
-                self.sendMessage = 'Waiting for ' + (self.sendPeerAlias || 'device') +
-                    ' to accept (' + (q.index + 1) + ' of ' + q.specs.length + ')...';
-                if (self.sendOpen) self.renderSendScreen();
-                client.sendFile(q.peerId, nextSpec.path, {
-                    title: nextSpec.title,
-                    mimeType: nextSpec.mimeType
-                }).catch(function (err) {
-                    self._seqQueue = null;
-                    self._sendInFlight = false;
-                    self._cleanupStagingFiles();
-                    if (!self.sendOpen) {
-                        self.closeSendSession(true);
-                        return;
-                    }
-                    self.log.warn('Sequential fallback sendFile failed: ' + (err && err.message || err));
-                    self.sendPhase = self.sendCancelRequested ? 'idle' : 'error';
-                    self.sendMessage = self.sendCancelRequested ? 'Transfer cancelled.' : friendlySendError(err);
-                    self.renderSendScreen();
-                });
-                return;
-            }
-            self._seqQueue = null;
-        }
 
         self._sendInFlight = false;
         self._cleanupStagingFiles();
@@ -1232,7 +1251,6 @@ DashcamUIController.prototype._startLocalSendClient = function () {
         }
         if (self._sendInFlight || self.sendPhase === 'sending') {
             self._sendInFlight = false;
-            self._seqQueue = null;
             self._cleanupStagingFiles();
             self.sendPhase = self.sendCancelRequested ? 'idle' : 'error';
             self.sendPercent = 0;
@@ -1251,7 +1269,6 @@ DashcamUIController.prototype._startLocalSendClient = function () {
             return;
         }
         self._sendInFlight = false;
-        self._seqQueue = null;
         self._cleanupStagingFiles();
         self.sendPhase = 'error';
         self.sendMessage = friendlySendError(err);
@@ -1291,7 +1308,6 @@ DashcamUIController.prototype.closeSendSession = function (forceAbort) {
     var wasSending = this._sendInFlight;
     this._sendInFlight = false;
     this.sendPhase = 'idle';
-    this._seqQueue = null;
     if (this.lsClient) {
         var cl = this.lsClient;
         this.lsClient = null;
@@ -1327,7 +1343,7 @@ DashcamUIController.prototype.renderSendScreen = function () {
 
     ui.cells('BTN_SND_FORMAT', 0, {
         Text1stRow: 'Video Format',
-        Text2ndRow: asMp4 ? 'MP4 (Plays on iPhone & Android)' : 'Original (.ts)'
+        Text2ndRow: asMp4 ? 'MP4 · Slower, plays on iPhone & Android' : 'Original (.ts) · Fast'
     });
     ui.enabled('BTN_SND_FORMAT', this.sendPhase !== 'preparing' && this.sendPhase !== 'sending');
 
@@ -1411,24 +1427,6 @@ DashcamUIController.prototype.onRefreshPeers = function () {
     });
 };
 
-DashcamUIController.prototype._startSequentialFallback = function (peer, stagedSpecs) {
-    this._seqQueue = {
-        peerId: peer.id,
-        specs: stagedSpecs,
-        index: 0
-    };
-    this._sendInFlight = true;
-    this.sendPhase = 'sending';
-    this.sendPercent = 0;
-    this.sendMessage = 'Waiting for ' + this.sendPeerAlias + ' to accept (1 of ' + stagedSpecs.length + ')...';
-    this.renderSendScreen();
-    var first = stagedSpecs[0];
-    return this.lsClient.sendFile(peer.id, first.path, {
-        title: first.title,
-        mimeType: first.mimeType
-    });
-};
-
 DashcamUIController.prototype.onPeerClick = function (peerIdx) {
     if (this.sendPhase === 'preparing' || this.sendPhase === 'sending') return Promise.resolve();
     if (this.lsState && this.lsState.busy) {
@@ -1451,8 +1449,17 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
     var stamp = Date.now();
     var totalFiles = files.length;
 
+    try {
+        mkdirpSync(this.tmpDir);
+    } catch (dirErr) {
+        this.log.warn('mkdirpSync tmpDir failed: ' + (dirErr && dirErr.message || dirErr));
+        this.sendPhase = 'error';
+        this.sendMessage = friendlySendError(dirErr);
+        this.renderSendScreen();
+        return Promise.resolve();
+    }
+
     this._cleanupStagingFiles();
-    this._seqQueue = null;
     this.sendCancelRequested = false;
     this.sendPhase = 'preparing';
     this.sendPercent = 0;
@@ -1537,19 +1544,8 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
             });
         }
 
-        if (typeof self.lsClient.sendMultipleFiles === 'function') {
-            return self.lsClient.sendMultipleFiles(peer.id, stagedSpecs).catch(function (err) {
-                var msg = (err && err.message) ? String(err.message) : '';
-                if (/unknown operation/i.test(msg)) {
-                    self.log.warn('LocalSend daemon lacks send_multiple_files; falling back to sequential sends');
-                    return self._startSequentialFallback(peer, stagedSpecs);
-                }
-                throw err;
-            });
-        }
-        return self._startSequentialFallback(peer, stagedSpecs);
+        return self.lsClient.sendMultipleFiles(peer.id, stagedSpecs);
     }).catch(function (err) {
-        self._seqQueue = null;
         self._sendInFlight = false;
         self._cleanupStagingFiles();
         if (!self.sendOpen) return;
@@ -1564,7 +1560,6 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
 
 DashcamUIController.prototype._finishLocalCancel = function () {
     this._sendInFlight = false;
-    this._seqQueue = null;
     this._cleanupStagingFiles();
     this.sendPhase = 'idle';
     this.sendPercent = 0;
@@ -1575,7 +1570,6 @@ DashcamUIController.prototype._finishLocalCancel = function () {
 DashcamUIController.prototype.onCancelSend = function () {
     var self = this;
     this.sendCancelRequested = true;
-    this._seqQueue = null;
     if (this.sendPhase === 'preparing') {
         this.sendMessage = 'Cancelling...';
         this.renderSendScreen();
@@ -1729,8 +1723,8 @@ DashcamUIController.prototype.renderSettings = function () {
     ui.cells('SET_REMUX', 0, {
         Text1stRow: 'Convert to MP4',
         Text2ndRow: this.getRemuxEnabled()
-            ? 'On · Plays in iPhone Photos and Android Gallery'
-            : 'Off · Sends original .ts video'
+            ? 'On · Slower on iDrive, plays in iPhone Photos'
+            : 'Off · Sends original .ts (fast)'
     });
 
     if (sc.keptAvailable) {
@@ -1774,7 +1768,8 @@ DashcamUIController.prototype.renderAbout = function () {
         'Wireless transfers require MGU LocalSend Service from MGU Store.',
         '',
         'Open-Source Licenses:',
-        '- Dashcam Sender: GNU GPL v3.0',
+        '- Dashcam Sender: MIT License',
+        '- MGU LocalSend Client: MIT License',
         '- idrive7-apps kit: MIT License'
     ].join('\n');
     this.ui.text('ABT_BODY', body);
@@ -1800,6 +1795,7 @@ DashcamUIController.prototype.shutdown = function () {
 };
 
 module.exports = {
+    MIN_LOCALSEND_VERSION: MIN_LOCALSEND_VERSION,
     DashcamUIController: DashcamUIController,
     friendlySendError: friendlySendError
 };

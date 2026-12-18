@@ -4,11 +4,24 @@
   "description": "Play BMW Drive Recorder videos on iDrive, convert to phone-ready MP4, send wirelessly via LocalSend, and manage saved clips.",
   "version": "0.1.3",
   "startType": "manually",
-  "license": "GPL-3.0-only",
+  "license": "MIT",
   "vendor": "chyiz",
+  "bundleNotices": [
+    "Dashcam Sender - BMW Drive Recorder viewer and wireless exporter for BMW iDrive 7 (MIT License, see LICENSE).",
+    "Copyright (c) 2026 chyiz (https://github.com/chyiz)",
+    "",
+    "Bundled open-source components retain their upstream licenses:",
+    "- kit/* (chyiz/mgu-kit & cauliflowermossgrape/idrive7-apps): MIT License",
+    "- mgu_localsend_client.js (chyiz/mgu-localsend): MIT License"
+  ],
+  "repoTitle": "GitHub Repository",
+  "repoLink": "github.com/chyiz/idrive7-dashcam-sender",
   "loggingId": "OA7D",
   "iconGlyph": "DR",
   "mguHmi": ["ID7"],
+  "requires": {
+    "mgu-localsend": "0.2.4"
+  },
   "startUpGroups": [929],
   "signals": {
     "de.bmw.infotainment.entertainment.mediaplayer.MediaPlayer": {
@@ -239,7 +252,7 @@
     }
   ],
   "settings": [
-    { "key": "remuxMp4", "label": "Convert to MP4", "type": "bool", "default": true, "hidden": true },
+    { "key": "remuxMp4", "label": "Convert to MP4", "type": "bool", "default": false, "reset": "ts-default-1", "hidden": true },
     { "key": "includeKept", "label": "Include Kept Clips", "type": "bool", "default": false, "hidden": true }
   ]
 }

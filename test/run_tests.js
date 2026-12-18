@@ -239,7 +239,7 @@ function createFakeUi() {
 }
 
 function createFakeSettings(init) {
-    var vals = Object.assign({ remuxMp4: true, includeKept: false }, init || {});
+    var vals = Object.assign({ remuxMp4: false, includeKept: false }, init || {});
     return {
         get: function (k) { return vals[k]; },
         set: function (k, v) { vals[k] = v; }
@@ -495,6 +495,9 @@ test('player: connects audio, plays file, handles sinkNotification & PAUSE->STOP
 test('ui_controller: browse, thumbnail preview, play, send MP4 + cleanup + delete-after-send', function () {
     var root = makeTempDir('ds-ui-rec-');
     var tmpDir = makeTempDir('ds-ui-tmp-');
+    var uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+    var staleStage = path.join(tmpDir, 'dashcam_sender_' + uid + '_stale.mp4');
+    fs.writeFileSync(staleStage, 'orphan');
     var c1 = path.join(root, '03.10.2025_11_52_49_Event');
     var c2 = path.join(root, '19.04.2026_19_20_15_Crash');
     fs.mkdirSync(c1);
@@ -505,7 +508,7 @@ test('ui_controller: browse, thumbnail preview, play, send MP4 + cleanup + delet
     fs.writeFileSync(path.join(c2, '20260419_192015(40sec)_DriveRecorder_Crash_all_cameras.jpg'), Buffer.from([0xff, 0xd8, 0xff]));
 
     var ui = createFakeUi();
-    var settings = createFakeSettings({ remuxMp4: true });
+    var settings = createFakeSettings(); // defaults to remuxMp4: false (original .ts)
     var playedFiles = [];
     var stopCount = 0;
 
@@ -566,7 +569,10 @@ test('ui_controller: browse, thumbnail preview, play, send MP4 + cleanup + delet
         settings: settings,
         player: fakePlayer,
         localsend: {
-            isAvailable: function () { return Promise.resolve(true); },
+            probeService: function (o) {
+                assert.strictEqual(o.minVersion, uiMod.MIN_LOCALSEND_VERSION);
+                return Promise.resolve({ available: true, version: '0.2.4', compatible: true });
+            },
             LocalSendClient: MockLocalSendClient
         },
         scanOpts: { stockDir: root, keptDir: '' },
@@ -574,6 +580,8 @@ test('ui_controller: browse, thumbnail preview, play, send MP4 + cleanup + delet
     });
 
     ctrl.init();
+    assert.strictEqual(fs.existsSync(staleStage), false, 'init must sweep orphaned staging files');
+    assert.strictEqual(ctrl.getRemuxEnabled(), false, 'default format must be original .ts');
     assert(ui.textMap.LIST_SUMMARY.indexOf('2 / 10 recordings') === 0);
     assert.strictEqual(ui.visibleMap.REC_0, true);
     assert.strictEqual(ui.visibleMap.REC_1, true);
@@ -613,9 +621,13 @@ test('ui_controller: browse, thumbnail preview, play, send MP4 + cleanup + delet
     }).then(function () {
         assert.strictEqual(ui.visibleMap.SND_PEER_0, true);
         assert.strictEqual(ui.cellsMap.SND_PEER_0.Text1stRow, 'Chyiz iPhone');
+        assert(/Original \(\.ts\)/.test(ui.cellsMap.BTN_SND_FORMAT.Text2ndRow));
 
-        // Tap peer 0 -> remuxes TS to MP4 in tmpDir and calls sendFile
-        return ui.click('SND_PEER_0');
+        // Explicitly opt in to MP4 conversion on SEND_SCREEN, then tap peer 0 -> remuxes TS to MP4 and calls sendFile
+        return ui.click('BTN_SND_FORMAT').then(function () {
+            assert(/MP4/.test(ui.cellsMap.BTN_SND_FORMAT.Text2ndRow));
+            return ui.click('SND_PEER_0');
+        });
     }).then(function () {
         assert.strictEqual(sentCalls.length, 1);
         assert.strictEqual(sentCalls[0].exists, true);
@@ -652,26 +664,44 @@ test('ui_controller: browse, thumbnail preview, play, send MP4 + cleanup + delet
     });
 });
 
-test('ui_controller: handles missing mgu-localsend gracefully', function () {
+test('ui_controller: handles missing and outdated mgu-localsend daemon cleanly via version check', function () {
     var root = makeTempDir('ds-nols-');
     var c1 = path.join(root, '03.10.2025_11_52_49_Event');
     fs.mkdirSync(c1);
     fs.writeFileSync(path.join(c1, '20251003_115250(20sec)_DriveRecorder_Event_all_cameras.ts'), Buffer.alloc(512));
 
     var ui = createFakeUi();
+    var probeResp = { available: false, version: '', compatible: false };
+    var clientConstructed = 0;
     var ctrl = new uiMod.DashcamUIController({
         ui: ui,
         settings: createFakeSettings(),
         player: null,
-        localsend: { isAvailable: function () { return Promise.resolve(false); } },
+        localsend: {
+            probeService: function (o) {
+                assert.strictEqual(o.minVersion, uiMod.MIN_LOCALSEND_VERSION);
+                return Promise.resolve(probeResp);
+            },
+            LocalSendClient: function () { clientConstructed++; }
+        },
         scanOpts: { stockDir: root, keptDir: '' }
     });
     ctrl.init();
     return ctrl.onRecordingClick(0).then(function () {
         return ui.click('BTN_DET_SEND');
     }).then(function () {
-        assert(/MGU LocalSend Service/i.test(ui.textMap.SND_STATUS));
+        assert(/Install MGU LocalSend Service/i.test(ui.textMap.SND_STATUS));
         assert.strictEqual(ui.visibleMap.SND_PEER_0, false);
+        assert.strictEqual(clientConstructed, 0);
+        ctrl.closeSendSession(true);
+
+        // Now simulate installed but older daemon version (0.2.2 < 0.2.4)
+        probeResp = { available: true, version: '0.2.2', compatible: false };
+        return ui.click('BTN_DET_SEND');
+    }).then(function () {
+        assert.strictEqual(ui.textMap.SND_STATUS, 'Update MGU LocalSend Service in MGU Store to send videos.');
+        assert.strictEqual(ui.visibleMap.SND_PEER_0, false);
+        assert.strictEqual(clientConstructed, 0);
         rmrf(root);
     }).catch(function (err) {
         rmrf(root);
@@ -775,7 +805,7 @@ test('ui_controller: Send All uses sendMultipleFiles batch and 1-tap Delete All 
     });
 });
 
-test('ui_controller: multi-select picks subset, falls back to sequential sendFile on older daemon, deletes only sent', function () {
+test('ui_controller: multi-select picks subset, sends original .ts by default via sendMultipleFiles, deletes only sent', function () {
     var root = makeTempDir('ds-sel-rec-');
     var tmpDir = makeTempDir('ds-sel-tmp-');
     var c1 = path.join(root, '01.10.2025_10_00_00_Event');
@@ -788,44 +818,44 @@ test('ui_controller: multi-select picks subset, falls back to sequential sendFil
     });
 
     var ui = createFakeUi();
-    var singleCalls = [];
+    var multiCalls = [];
     var activeClient = null;
-    function MockLegacyClient() {
+    function MockMultiClient() {
         EventEmitter.call(this);
         this.connected = false;
         activeClient = this;
     }
-    MockLegacyClient.prototype = Object.create(EventEmitter.prototype);
-    MockLegacyClient.prototype.start = function () {
+    MockMultiClient.prototype = Object.create(EventEmitter.prototype);
+    MockMultiClient.prototype.start = function () {
         var self = this;
         this.connected = true;
         setImmediate(function () { self.emit('connected'); });
     };
-    MockLegacyClient.prototype.startDiscovery = function () {
+    MockMultiClient.prototype.startDiscovery = function () {
         return Promise.resolve({
             ok: true,
-            state: { active: true, discovering: true, peers: [{ id: 'P1', alias: 'Legacy Phone', deviceModel: 'iPhone' }] }
+            state: { active: true, discovering: true, peers: [{ id: 'P1', alias: 'My Phone', deviceModel: 'iPhone' }] }
         });
     };
-    MockLegacyClient.prototype.stopDiscovery = function () {
+    MockMultiClient.prototype.stopDiscovery = function () {
         return Promise.resolve({ ok: true });
     };
-    MockLegacyClient.prototype.sendMultipleFiles = function () {
-        return Promise.reject(new Error('unknown operation: send_multiple_files'));
-    };
-    MockLegacyClient.prototype.sendFile = function (peerId, fp, meta) {
-        singleCalls.push({ peerId: peerId, path: fp, title: meta.title, exists: fs.existsSync(fp) });
+    MockMultiClient.prototype.sendMultipleFiles = function (peerId, files) {
+        multiCalls.push({
+            peerId: peerId,
+            files: files.map(function (f) { return { path: f.path, title: f.title, mimeType: f.mimeType, exists: fs.existsSync(f.path) }; })
+        });
         return Promise.resolve({ ok: true });
     };
-    MockLegacyClient.prototype.close = function () { this.connected = false; };
+    MockMultiClient.prototype.close = function () { this.connected = false; };
 
     var ctrl = new uiMod.DashcamUIController({
         ui: ui,
-        settings: createFakeSettings({ remuxMp4: false }),
+        settings: createFakeSettings(), // defaults to remuxMp4: false (.ts)
         player: null,
         localsend: {
-            isAvailable: function () { return Promise.resolve(true); },
-            LocalSendClient: MockLegacyClient
+            probeService: function () { return Promise.resolve({ available: true, version: '0.2.4', compatible: true }); },
+            LocalSendClient: MockMultiClient
         },
         scanOpts: { stockDir: root, keptDir: '' },
         tmpDir: tmpDir
@@ -851,23 +881,17 @@ test('ui_controller: multi-select picks subset, falls back to sequential sendFil
     }).then(function () {
         return ui.click('SND_PEER_0');
     }).then(function () {
-        // Fallback started with first file
-        assert.strictEqual(singleCalls.length, 1);
-        assert.strictEqual(singleCalls[0].exists, true);
-        // Complete first file -> automatically triggers second file
+        assert.strictEqual(multiCalls.length, 1);
+        assert.strictEqual(multiCalls[0].files.length, 2);
+        assert.strictEqual(multiCalls[0].files[0].exists, true);
+        assert.strictEqual(multiCalls[0].files[1].exists, true);
+        assert(multiCalls[0].files[0].title.endsWith('.ts'), 'default export must be .ts');
+        assert.strictEqual(multiCalls[0].files[0].mimeType, 'video/mp2t');
         activeClient.emit('transfer_done', {
-            transfer: { direction: 'out', state: 'done', peerAlias: 'Legacy Phone' }
+            transfer: { direction: 'out', state: 'done', peerAlias: 'My Phone', filesDone: 2, filesTotal: 2 }
         });
-        return new Promise(function (r) { setTimeout(r, 20); });
-    }).then(function () {
-        assert.strictEqual(fs.existsSync(singleCalls[0].path), false);
-        assert.strictEqual(singleCalls.length, 2);
-        assert.strictEqual(singleCalls[1].exists, true);
-        // Complete second file -> SEND_DONE_POPUP opens with Delete Sent (2)
-        activeClient.emit('transfer_done', {
-            transfer: { direction: 'out', state: 'done', peerAlias: 'Legacy Phone' }
-        });
-        assert.strictEqual(fs.existsSync(singleCalls[1].path), false);
+        assert.strictEqual(fs.existsSync(multiCalls[0].files[0].path), false);
+        assert.strictEqual(fs.existsSync(multiCalls[0].files[1].path), false);
         assert.strictEqual(ui.openStates[ui.openStates.length - 1], 'SEND_DONE_POPUP');
         assert.strictEqual(ui.textMap.BTN_DONE_DELETE, 'Delete Sent (2)');
         return ui.click('BTN_DONE_DELETE');
@@ -1330,9 +1354,12 @@ test('package: built .tgz has startUpGroups [929], toolbar PNGs, native playback
 
     var pkg = JSON.parse(cp.execFileSync('tar', ['-xOzf', tgzPath, 'package/package.json'], { encoding: 'utf8' }));
     assert.strictEqual(pkg.name, 'dashcam_sender');
-    assert.strictEqual(pkg.license, 'GPL-3.0-only');
+    assert.strictEqual(pkg.license, 'MIT');
     assert.strictEqual(pkg.mguAppStartType, 'manually');
     assert.deepStrictEqual(pkg.oapAppSettings.startUpGroups, [929]);
+    assert.strictEqual(appSpec.requires && appSpec.requires['mgu-localsend'], '0.2.4');
+    assert.strictEqual(appSpec.settings[0].key, 'remuxMp4');
+    assert.strictEqual(appSpec.settings[0].default, false);
 
     var xml = cp.execFileSync('tar', ['-xOzf', tgzPath, 'package/rhmiData/uiDescriptions/ID7/application.xml'], { encoding: 'utf8' });
     assert(xml.indexOf('LT_State_DriveRecorder_Playback') >= 0, 'missing native playback layout');
