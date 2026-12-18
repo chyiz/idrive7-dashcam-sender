@@ -20,7 +20,7 @@
   "iconGlyph": "DR",
   "mguHmi": ["ID7"],
   "requires": {
-    "mgu-localsend": "0.2.4"
+    "mgu-localsend": "0.2.5"
   },
   "startUpGroups": [929],
   "signals": {
@@ -168,6 +168,8 @@
         ["tworow", "SET_SOURCE", "Recording Source", {"2": 0}],
         ["tworow", "SET_STORAGE", "Storage"],
         ["tworow", "SET_DELETE_ALL", "Delete All Recordings"],
+        ["tworow", "SET_DEBUG_LOG", "Diagnostic Logging"],
+        ["tworow", "SET_SEND_LOG", "Send Diagnostic Log"],
         ["tworow", "SET_ABOUT", "About"]
       ]
     },
@@ -253,6 +255,7 @@
   ],
   "settings": [
     { "key": "remuxMp4", "label": "Convert to MP4", "type": "bool", "default": false, "reset": "ts-default-1", "hidden": true },
-    { "key": "includeKept", "label": "Include Kept Clips", "type": "bool", "default": false, "hidden": true }
+    { "key": "includeKept", "label": "Include Kept Clips", "type": "bool", "default": false, "hidden": true },
+    { "key": "debugLog", "label": "Diagnostic Logging", "type": "bool", "default": false, "hidden": true }
   ]
 }

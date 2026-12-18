@@ -17,12 +17,42 @@
  */
 var fs = require('fs');
 var path = require('path');
+var childProcess = require('child_process');
 var recordings = require('./recordings');
 var tsRemux = require('./ts_remux');
 
 var PAGE_SIZE = 10;
 var PEER_SLOTS = 5;
-var MIN_LOCALSEND_VERSION = '0.2.4';
+var MIN_LOCALSEND_VERSION = '0.2.5';
+var MP4_TMP_HEADROOM_BYTES = 32 * 1024 * 1024; // Keep at least 32 MB free in /tmp RAM
+
+function getFreeBytesDefault(dir) {
+    try {
+        var out = childProcess.execFileSync('df', ['-Pk', dir], {
+            encoding: 'utf8',
+            timeout: 2000,
+            stdio: ['ignore', 'pipe', 'ignore']
+        });
+        var lines = String(out || '').trim().split('\n');
+        if (lines.length < 2) return -1;
+        var cols = lines[lines.length - 1].trim().split(/\s+/);
+        if (cols.length < 4) return -1;
+        var availKb = parseInt(cols[3], 10);
+        return isFinite(availKb) && availKb >= 0 ? availKb * 1024 : -1;
+    } catch (e) {
+        return -1;
+    }
+}
+
+function formatErrDetail(err) {
+    if (!err) return 'unknown';
+    var parts = [];
+    if (err.code) parts.push('code=' + err.code);
+    if (err.status) parts.push('status=' + err.status);
+    if (err.message) parts.push(String(err.message));
+    else parts.push(String(err));
+    return parts.join(' ');
+}
 
 function mkdirpSync(dir) {
     var target = path.resolve(dir);
@@ -75,7 +105,9 @@ function friendlySendError(err) {
     if (/busy/i.test(raw)) return 'The receiving device is busy with another transfer.';
     if (/PIN/i.test(raw)) return 'The receiving device requires a PIN.';
     if (/no longer available/i.test(raw)) return 'Device is no longer nearby. Refresh and try again.';
-    if (/ENOSPC/i.test(raw)) return 'Not enough temporary space on the car to prepare this video.';
+    if (/Not enough temporary space to convert/i.test(raw)) return raw;
+    if (/ENOSPC|EDQUOT|disk quota|no space/i.test(raw)) return 'Not enough temporary space on the car to prepare this video.';
+    if (/EACCES|permission denied/i.test(raw)) return 'Could not access this video file. Please try again.';
     if (/Encrypted/i.test(raw)) return 'This video cannot be converted to MP4. Switch Video Format to Original (.ts).';
     if (/H\.264|Unsupported|No video|not a valid/i.test(raw)) {
         return 'Could not convert this video to MP4. Try switching Video Format to Original (.ts).';
@@ -97,7 +129,9 @@ function DashcamUIController(opts) {
     this.log = opts.log || { info: function () {}, warn: function () {}, error: function () {} };
     this.version = opts.version || '0.1.0';
     this.scanOpts = opts.scanOpts || {};
+    this.dataDir = opts.dataDir || '';
     this.tmpDir = opts.tmpDir || '/tmp';
+    this.getFreeBytesFn = opts.getFreeBytesFn || getFreeBytesDefault;
     this.remuxFn = opts.remuxFn || tsRemux.remuxTsToMp4;
     this.copyFn = opts.copyFn || tsRemux.copyToTempAsync;
 
@@ -124,11 +158,13 @@ function DashcamUIController(opts) {
     // On-demand LocalSend client (connected ONLY while SEND_SCREEN is active!)
     this.lsClient = null;
     this.lsAvailable = null; // null | true | false
+    this.lsVersion = '';
     this.lsState = null;
     this.sendOpen = false;
-    this.sendMode = 'single'; // 'single' | 'multi' | 'all'
+    this.sendMode = 'single'; // 'single' | 'multi' | 'all' | 'log'
     this.sendTargetClips = [];
     this.sendTargetFiles = [];
+    this._logSendSpec = null; // { path, title, sizeBytes } when sendMode === 'log'
     this.sendPhase = 'idle'; // 'idle' | 'preparing' | 'sending' | 'error'
     this.sendPercent = 0;
     this.sendPeerAlias = '';
@@ -152,6 +188,17 @@ DashcamUIController.prototype.getRemuxEnabled = function () {
 DashcamUIController.prototype.getIncludeKept = function () {
     if (!this.settings || typeof this.settings.get !== 'function') return false;
     return this.settings.get('includeKept') === true;
+};
+
+DashcamUIController.prototype.getDebugLogEnabled = function () {
+    if (!this.settings || typeof this.settings.get !== 'function') return false;
+    return this.settings.get('debugLog') === true;
+};
+
+DashcamUIController.prototype._debug = function (msg) {
+    if (this.getDebugLogEnabled() && this.log && typeof this.log.info === 'function') {
+        this.log.info('[DEBUG] ' + msg);
+    }
 };
 
 DashcamUIController.prototype.getSelectedClip = function () {
@@ -293,6 +340,8 @@ DashcamUIController.prototype.init = function () {
     ui.onClick('SET_REMUX', function () { return self.onToggleRemux(); });
     ui.onClick('SET_SOURCE', function () { return self.onToggleSource(); });
     ui.onClick('SET_DELETE_ALL', function () { return self.promptDeleteAll(); });
+    ui.onClick('SET_DEBUG_LOG', function () { return self.onToggleDebugLog(); });
+    ui.onClick('SET_SEND_LOG', function () { return self.onSendDiagnosticLog(); });
     ui.onClick('SET_ABOUT', function () {
         self.renderAbout();
         return ui.open('ABOUT');
@@ -352,7 +401,12 @@ DashcamUIController.prototype.init = function () {
     }
 
     this._sweepStaleStagingFiles();
+    this.log.info('dashcam_sender started v' + this.version + ' tmpDir=' + this.tmpDir + ' remuxMp4=' + this.getRemuxEnabled() + ' debugLog=' + this.getDebugLogEnabled());
     this.refreshRecordings();
+    if (this.scan) {
+        this.log.info('Initial clip scan: stock=' + this.scan.stockCount + ' bytes=' + this.scan.stockBytes +
+            (this.scan.keptAvailable ? (' kept=' + this.scan.keptCount) : ''));
+    }
 };
 
 DashcamUIController.prototype._sweepStaleStagingFiles = function () {
@@ -360,6 +414,9 @@ DashcamUIController.prototype._sweepStaleStagingFiles = function () {
     var prefix = 'dashcam_sender_' + uid + '_';
     var dirs = [this.tmpDir];
     if (this.tmpDir !== '/tmp') dirs.push('/tmp');
+    var legacyDataTmp = this.dataDir ? path.join(this.dataDir, 'tmp') : '';
+    if (legacyDataTmp && dirs.indexOf(legacyDataTmp) === -1) dirs.push(legacyDataTmp);
+
     for (var d = 0; d < dirs.length; d++) {
         var dir = dirs[d];
         if (!dir || !fs.existsSync(dir)) continue;
@@ -367,9 +424,12 @@ DashcamUIController.prototype._sweepStaleStagingFiles = function () {
             var entries = fs.readdirSync(dir);
             for (var i = 0; i < entries.length; i++) {
                 var name = entries[i];
-                if (name.indexOf(prefix) === 0 || (dir === this.tmpDir && name.indexOf('dashcam_sender_') === 0)) {
+                if (name.indexOf(prefix) === 0 || (dir !== '/tmp' && name.indexOf('dashcam_sender_') === 0)) {
                     try { fs.unlinkSync(path.join(dir, name)); } catch (e) {}
                 }
+            }
+            if (legacyDataTmp && dir === legacyDataTmp) {
+                try { fs.rmdirSync(legacyDataTmp); } catch (e) {}
             }
         } catch (e) {}
     }
@@ -1063,6 +1123,33 @@ DashcamUIController.prototype.openSendWithTargets = function (mode, clips, singl
     this.sendMode = mode || (clips.length > 1 ? 'multi' : 'single');
     this.sendTargetClips = clips.slice();
     this.sendTargetFiles = files;
+    this._logSendSpec = null;
+    this.sendOpen = true;
+    this.sendPhase = 'idle';
+    this.sendPercent = 0;
+    this.sendPeerAlias = '';
+    this.sendMessage = 'Checking wireless sharing...';
+    this.sendCancelRequested = false;
+    this._sendInFlight = false;
+
+    this.renderSendScreen();
+    return this.ui.open('SEND_SCREEN').then(function () {
+        return self._connectLocalSend();
+    });
+};
+
+DashcamUIController.prototype.openSendForLog = function (filePath, title, sizeBytes) {
+    var self = this;
+    if (this._sendInFlight && this.lsClient) {
+        try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch (e) {}
+        return this.showStatusPopup('Transfer In Progress', 'Wait for the current transfer to finish before sending the diagnostic log.');
+    }
+    this._cleanupStagingFiles();
+    this._activeStagingPaths = [filePath];
+    this.sendMode = 'log';
+    this.sendTargetClips = [];
+    this.sendTargetFiles = [];
+    this._logSendSpec = { path: filePath, title: title, sizeBytes: sizeBytes };
     this.sendOpen = true;
     this.sendPhase = 'idle';
     this.sendPercent = 0;
@@ -1110,12 +1197,15 @@ DashcamUIController.prototype._connectLocalSend = function () {
         }
         if (info.compatible === false) {
             self.lsAvailable = false;
+            self.lsVersion = info.version || '';
             self.log.warn('LocalSend service v' + (info.version || 'unknown') + ' is older than required v' + MIN_LOCALSEND_VERSION);
             self.sendMessage = 'Update MGU LocalSend Service in MGU Store to send videos.';
             self.renderSendScreen();
             return;
         }
         self.lsAvailable = true;
+        self.lsVersion = info.version || '';
+        self._debug('LocalSend service ready v' + (self.lsVersion || 'unknown'));
         self._startLocalSendClient();
     }).catch(function () {
         if (!self.sendOpen) return;
@@ -1146,6 +1236,8 @@ DashcamUIController.prototype._startLocalSendClient = function () {
             if (resp && resp.state) self.lsState = resp.state;
             if (self.lsState && self.lsState.busy) {
                 self.sendMessage = 'Another transfer is in progress. Wait for it to finish and try again.';
+            } else if (self.sendMode === 'log') {
+                self.sendMessage = 'Select a device below to send the diagnostic log.';
             } else {
                 self.sendMessage = self.sendTargetFiles.length > 1
                     ? 'Select a device below to send ' + self.sendTargetFiles.length + ' videos.'
@@ -1208,6 +1300,19 @@ DashcamUIController.prototype._startLocalSendClient = function () {
         self.sendPercent = 0;
 
         if (tr.state === 'done') {
+            var peerName = tr.peerAlias || self.sendPeerAlias || 'device';
+            if (self.sendMode === 'log') {
+                self._logSendSpec = null;
+                self.log.info('Diagnostic log sent to ' + peerName);
+                self.sendMessage = 'Diagnostic log sent to ' + peerName + '.';
+                if (self.sendOpen) {
+                    self.renderSendScreen();
+                    self.showStatusPopup('Diagnostic Log Sent', 'Sent to ' + peerName + '.');
+                } else {
+                    self.closeSendSession(true);
+                }
+                return;
+            }
             var sentClips = self.sendTargetClips.length ? self.sendTargetClips.slice() : [];
             if (sentClips.length === 0) {
                 var fallbackRec = self.getSelectedClip();
@@ -1217,7 +1322,8 @@ DashcamUIController.prototype._startLocalSendClient = function () {
                 self.sentIds[sentClips[c].id] = true;
             }
             self._lastSentClips = sentClips;
-            self._lastSentPeerAlias = tr.peerAlias || self.sendPeerAlias || 'device';
+            self._lastSentPeerAlias = peerName;
+            self.log.info('Send completed: mode=' + self.sendMode + ' clips=' + sentClips.length + ' bytes=' + (tr.bytesTotal || 0) + ' peer=' + peerName);
             self.sendMessage = sentClips.length > 1
                 ? 'Sent ' + sentClips.length + ' recordings to ' + self._lastSentPeerAlias + '.'
                 : 'Sent to ' + self._lastSentPeerAlias + '.';
@@ -1231,11 +1337,12 @@ DashcamUIController.prototype._startLocalSendClient = function () {
                 self.closeSendSession(true);
             }
         } else if (tr.state === 'cancelled' || self.sendCancelRequested) {
+            self.log.info('Send cancelled: mode=' + self.sendMode);
             self.sendMessage = 'Transfer cancelled.';
             if (self.sendOpen) self.renderSendScreen();
             else self.closeSendSession(true);
         } else {
-            self.log.warn('LocalSend transfer failed: ' + (tr.error || 'unknown'));
+            self.log.warn('LocalSend transfer failed: mode=' + self.sendMode + ' err=' + (tr.error || 'unknown'));
             self.sendPhase = 'error';
             self.sendMessage = friendlySendError(tr.error || 'Transfer failed.');
             if (self.sendOpen) self.renderSendScreen();
@@ -1322,6 +1429,7 @@ DashcamUIController.prototype.closeSendSession = function (forceAbort) {
         try { cl.close(); } catch (e) {}
     }
     this.lsState = null;
+    this._logSendSpec = null;
     this._cleanupStagingFiles();
 };
 
@@ -1329,9 +1437,13 @@ DashcamUIController.prototype.renderSendScreen = function () {
     var ui = this.ui;
     var clips = this.sendTargetClips;
     var files = this.sendTargetFiles;
+    var isLog = this.sendMode === 'log';
     var asMp4 = this.getRemuxEnabled();
 
-    if (clips.length > 1) {
+    if (isLog) {
+        var logBytes = (this._logSendSpec && this._logSendSpec.sizeBytes) || 0;
+        ui.text('SND_CLIP_HDR', 'Diagnostic Log · ' + recordings.formatBytes(logBytes));
+    } else if (clips.length > 1) {
         var totalBytes = 0;
         for (var k = 0; k < files.length; k++) totalBytes += files[k].vid.sizeBytes;
         ui.text('SND_CLIP_HDR', clips.length + ' recordings · ' + recordings.formatBytes(totalBytes));
@@ -1341,11 +1453,14 @@ DashcamUIController.prototype.renderSendScreen = function () {
         ui.text('SND_CLIP_HDR', 'Send Recording');
     }
 
-    ui.cells('BTN_SND_FORMAT', 0, {
-        Text1stRow: 'Video Format',
-        Text2ndRow: asMp4 ? 'MP4 · Slower, plays on iPhone & Android' : 'Original (.ts) · Fast'
-    });
-    ui.enabled('BTN_SND_FORMAT', this.sendPhase !== 'preparing' && this.sendPhase !== 'sending');
+    ui.visible('BTN_SND_FORMAT', !isLog);
+    if (!isLog) {
+        ui.cells('BTN_SND_FORMAT', 0, {
+            Text1stRow: 'Video Format',
+            Text2ndRow: asMp4 ? 'MP4 · Slower, plays on iPhone & Android' : 'Original (.ts) · Fast'
+        });
+        ui.enabled('BTN_SND_FORMAT', this.sendPhase !== 'preparing' && this.sendPhase !== 'sending');
+    }
 
     ui.text('SND_STATUS', this.sendMessage || 'Ready');
 
@@ -1436,42 +1551,50 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
     }
     var peers = (this.lsState && Array.isArray(this.lsState.peers)) ? this.lsState.peers : [];
     if (peerIdx < 0 || peerIdx >= peers.length) return Promise.resolve();
+    if (!this.lsClient) return Promise.resolve();
 
     var peer = peers[peerIdx];
-    var files = this.sendTargetFiles.slice();
-    if (files.length === 0 || !this.lsClient) return Promise.resolve();
-
     var self = this;
-    var asMp4 = this.getRemuxEnabled();
-    var mimeType = asMp4 ? 'video/mp4' : 'video/mp2t';
-    var ext = asMp4 ? '.mp4' : '.ts';
-    var uid = typeof process.getuid === 'function' ? process.getuid() : 0;
-    var stamp = Date.now();
-    var totalFiles = files.length;
 
-    try {
-        mkdirpSync(this.tmpDir);
-    } catch (dirErr) {
-        this.log.warn('mkdirpSync tmpDir failed: ' + (dirErr && dirErr.message || dirErr));
-        this.sendPhase = 'error';
-        this.sendMessage = friendlySendError(dirErr);
+    // Diagnostic log send: already staged as a tiny temp text file in /tmp.
+    if (this.sendMode === 'log') {
+        var logSpec = this._logSendSpec;
+        if (!logSpec || !logSpec.path) return Promise.resolve();
+        this.sendCancelRequested = false;
+        this._sendInFlight = true;
+        this.sendPhase = 'sending';
+        this.sendPercent = 0;
+        this.sendPeerAlias = peer.alias || peer.ip || 'device';
+        this.sendMessage = 'Waiting for ' + this.sendPeerAlias + ' to accept...';
         this.renderSendScreen();
-        return Promise.resolve();
+        this.log.info('Sending diagnostic log (' + (logSpec.sizeBytes || 0) + ' B) to ' + this.sendPeerAlias);
+        return this.lsClient.sendFile(peer.id, logSpec.path, {
+            title: logSpec.title,
+            mimeType: 'text/plain'
+        }).catch(function (err) {
+            self._sendInFlight = false;
+            self._cleanupStagingFiles();
+            self._logSendSpec = null;
+            if (!self.sendOpen) return;
+            self.log.warn('Diagnostic log send failed: ' + formatErrDetail(err));
+            self.sendPhase = 'error';
+            self.sendMessage = friendlySendError(err);
+            self.renderSendScreen();
+        });
     }
 
-    this._cleanupStagingFiles();
-    this.sendCancelRequested = false;
-    this.sendPhase = 'preparing';
-    this.sendPercent = 0;
-    this.sendPeerAlias = peer.alias || peer.ip || 'device';
-    this.sendMessage = totalFiles > 1
-        ? (asMp4 ? 'Converting 1 of ' + totalFiles + ' to MP4... 0%' : 'Preparing 1 of ' + totalFiles + '... 0%')
-        : (asMp4 ? 'Converting to MP4... 0%' : 'Preparing video... 0%');
-    this.renderSendScreen();
+    var files = this.sendTargetFiles.slice();
+    if (files.length === 0) return Promise.resolve();
+
+    var asMp4 = this.getRemuxEnabled();
+    var mimeType = asMp4 ? 'video/mp4' : 'video/mp2t';
+    var totalFiles = files.length;
+    var totalInputBytes = 0;
+    for (var fi = 0; fi < totalFiles; fi++) {
+        totalInputBytes += Number(files[fi].vid && files[fi].vid.sizeBytes) || 0;
+    }
 
     var usedNames = Object.create(null);
-    var stagedSpecs = [];
-
     function dedupTitle(name) {
         if (!usedNames[name]) {
             usedNames[name] = 1;
@@ -1482,24 +1605,111 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
         return dot > 0 ? name.slice(0, dot) + '_' + n + name.slice(dot) : name + '_' + n;
     }
 
+    this._cleanupStagingFiles();
+    this.sendCancelRequested = false;
+    this.sendPeerAlias = peer.alias || peer.ip || 'device';
+
+    // Default Original (.ts): send source Drive Recorder paths directly (zero copy, zero temp space!).
+    // Original paths are NEVER added to _activeStagingPaths so cleanup can never unlink recordings.
+    if (!asMp4) {
+        var directSpecs = [];
+        for (var di = 0; di < totalFiles; di++) {
+            var dEntry = files[di];
+            directSpecs.push({
+                path: dEntry.vid.filePath,
+                title: dedupTitle(recordings.buildExportFileName(dEntry.rec, dEntry.videoIdx, false)),
+                mimeType: mimeType
+            });
+        }
+        this._sendInFlight = true;
+        this.sendPhase = 'sending';
+        this.sendPercent = 0;
+        this.sendMessage = directSpecs.length > 1
+            ? 'Waiting for ' + this.sendPeerAlias + ' to accept ' + directSpecs.length + ' videos...'
+            : 'Waiting for ' + this.sendPeerAlias + ' to accept...';
+        this.renderSendScreen();
+        this.log.info('Starting direct .ts send: mode=' + this.sendMode + ' files=' + totalFiles +
+            ' bytes=' + totalInputBytes + ' peer=' + this.sendPeerAlias);
+
+        var directPromise = directSpecs.length === 1
+            ? this.lsClient.sendFile(peer.id, directSpecs[0].path, {
+                title: directSpecs[0].title,
+                mimeType: directSpecs[0].mimeType
+            })
+            : this.lsClient.sendMultipleFiles(peer.id, directSpecs);
+
+        return directPromise.catch(function (err) {
+            self._sendInFlight = false;
+            self._cleanupStagingFiles();
+            if (!self.sendOpen) return;
+            if (!self.sendCancelRequested) {
+                self.log.warn('Send failed (phase=direct_ts): ' + formatErrDetail(err));
+            }
+            self.sendPhase = self.sendCancelRequested ? 'idle' : 'error';
+            self.sendMessage = self.sendCancelRequested ? 'Transfer cancelled.' : friendlySendError(err);
+            self.renderSendScreen();
+        });
+    }
+
+    // Opt-in MP4 conversion: verify /tmp RAM headroom first so we fail cleanly instead of exhausting RAM.
+    var uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+    var stamp = Date.now();
+    try {
+        mkdirpSync(this.tmpDir);
+    } catch (dirErr) {
+        this.log.warn('mkdirpSync tmpDir failed (' + this.tmpDir + '): ' + formatErrDetail(dirErr));
+        this.sendPhase = 'error';
+        this.sendMessage = friendlySendError(dirErr);
+        this.renderSendScreen();
+        return Promise.resolve();
+    }
+
+    var freeBytes = typeof this.getFreeBytesFn === 'function' ? this.getFreeBytesFn(this.tmpDir) : -1;
+    var neededBytes = totalInputBytes + MP4_TMP_HEADROOM_BYTES;
+    if (freeBytes >= 0 && totalInputBytes > 0 && freeBytes < neededBytes) {
+        this.log.warn('Insufficient tmp space for MP4 conversion: tmpDir=' + this.tmpDir +
+            ' freeBytes=' + freeBytes + ' neededBytes=' + neededBytes + ' files=' + totalFiles);
+        this.sendPhase = 'error';
+        this.sendMessage = totalFiles > 1
+            ? 'Not enough temporary space to convert all ' + totalFiles + ' videos to MP4 at once. Send fewer clips or switch Video Format to Original (.ts).'
+            : 'Not enough temporary space on the car to convert this video to MP4. Try switching Video Format to Original (.ts).';
+        this.renderSendScreen();
+        return Promise.resolve();
+    }
+
+    this.log.info('Starting MP4 conversion & send: mode=' + this.sendMode + ' files=' + totalFiles +
+        ' bytes=' + totalInputBytes + ' tmpDir=' + this.tmpDir +
+        (freeBytes >= 0 ? (' freeBytes=' + freeBytes) : '') + ' peer=' + this.sendPeerAlias);
+
+    this.sendPhase = 'preparing';
+    this.sendPercent = 0;
+    this.sendMessage = totalFiles > 1
+        ? 'Converting 1 of ' + totalFiles + ' to MP4... 0%'
+        : 'Converting to MP4... 0%';
+    this.renderSendScreen();
+
+    var stagedSpecs = [];
+    var currentPhase = 'remux';
+
     function prepareAt(idx) {
         if (idx >= totalFiles) return Promise.resolve();
         if (self.sendCancelRequested || !self.sendOpen) {
             return Promise.reject(new Error('Cancelled'));
         }
         var entry = files[idx];
-        var exportName = dedupTitle(recordings.buildExportFileName(entry.rec, entry.videoIdx, asMp4));
-        var stagePath = path.join(self.tmpDir, 'dashcam_sender_' + uid + '_' + stamp + '_' + idx + ext);
+        var exportName = dedupTitle(recordings.buildExportFileName(entry.rec, entry.videoIdx, true));
+        var stagePath = path.join(self.tmpDir, 'dashcam_sender_' + uid + '_' + stamp + '_' + idx + '.mp4');
         self._activeStagingPaths.push(stagePath);
 
         var lastRenderedPct = -1;
         var prefix = totalFiles > 1
-            ? (asMp4 ? 'Converting ' + (idx + 1) + ' of ' + totalFiles + ' to MP4... ' : 'Preparing ' + (idx + 1) + ' of ' + totalFiles + '... ')
-            : (asMp4 ? 'Converting to MP4... ' : 'Preparing video... ');
+            ? 'Converting ' + (idx + 1) + ' of ' + totalFiles + ' to MP4... '
+            : 'Converting to MP4... ';
         self.sendPercent = 0;
         self.sendMessage = prefix + '0%';
         if (self.sendOpen) self.renderSendScreen();
 
+        var t0 = Date.now();
         var prepOpts = {
             creationTimeMs: entry.rec.timestampMs,
             shouldCancel: function () { return self.sendCancelRequested || !self.sendOpen; },
@@ -1513,11 +1723,9 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
             }
         };
 
-        var p = asMp4
-            ? self.remuxFn(entry.vid.filePath, stagePath, prepOpts)
-            : self.copyFn(entry.vid.filePath, stagePath, prepOpts);
-
-        return p.then(function () {
+        return self.remuxFn(entry.vid.filePath, stagePath, prepOpts).then(function (res) {
+            self._debug('Remuxed clip ' + (idx + 1) + '/' + totalFiles + ' in ' + (Date.now() - t0) +
+                'ms outBytes=' + (res && res.outputBytes || 0) + ' frames=' + (res && res.frames || 0));
             stagedSpecs.push({ path: stagePath, title: exportName, mimeType: mimeType });
             return prepareAt(idx + 1);
         });
@@ -1528,6 +1736,7 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
             self._cleanupStagingFiles();
             return;
         }
+        currentPhase = 'send_rpc';
         self._sendInFlight = true;
         self.sendPhase = 'sending';
         self.sendPercent = 0;
@@ -1550,7 +1759,7 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
         self._cleanupStagingFiles();
         if (!self.sendOpen) return;
         if (!self.sendCancelRequested) {
-            self.log.warn('Send failed: ' + (err && err.message || err));
+            self.log.warn('Send failed (phase=' + currentPhase + ', tmpDir=' + self.tmpDir + '): ' + formatErrDetail(err));
         }
         self.sendPhase = self.sendCancelRequested ? 'idle' : 'error';
         self.sendMessage = self.sendCancelRequested ? 'Transfer cancelled.' : friendlySendError(err);
@@ -1714,7 +1923,68 @@ DashcamUIController.prototype.confirmDeleteAll = function () {
     });
 };
 
-/* ---------------- Settings, About & Status Popup ---------------- */
+/* ---------------- Settings, Diagnostic Logs, About & Status Popup ---------------- */
+
+DashcamUIController.prototype.onToggleDebugLog = function () {
+    var next = !this.getDebugLogEnabled();
+    if (this.settings && typeof this.settings.set === 'function') {
+        this.settings.set('debugLog', next, 'user');
+    }
+    this.log.info('Diagnostic logging ' + (next ? 'enabled' : 'disabled'));
+    this.renderSettings();
+};
+
+DashcamUIController.prototype._readAppLogTail = function (maxBytes) {
+    if (!this.dataDir) return '';
+    var p = path.join(this.dataDir, 'dashcam_sender.log');
+    var prev = p + '.1';
+    var parts = [];
+    try { if (fs.existsSync(prev)) parts.push(fs.readFileSync(prev, 'utf8')); } catch (e) {}
+    try { if (fs.existsSync(p)) parts.push(fs.readFileSync(p, 'utf8')); } catch (e) {}
+    var text = parts.join('');
+    if (text.length > maxBytes) {
+        var sliced = text.slice(text.length - maxBytes);
+        var nl = sliced.indexOf('\n');
+        return nl >= 0 ? sliced.slice(nl + 1) : sliced;
+    }
+    return text;
+};
+
+DashcamUIController.prototype.onSendDiagnosticLog = function () {
+    var sc = this.scan || { stockCount: 0, stockMax: 10, stockBytes: 0, keptAvailable: false, keptCount: 0 };
+    var tmpFree = typeof this.getFreeBytesFn === 'function' ? this.getFreeBytesFn(this.tmpDir) : -1;
+    var dataFree = (this.dataDir && typeof this.getFreeBytesFn === 'function') ? this.getFreeBytesFn(this.dataDir) : -1;
+    var appTail = this._readAppLogTail(48 * 1024);
+    var stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+
+    var report = [
+        '=== Dashcam Sender Diagnostic Log ===',
+        'Timestamp: ' + new Date().toISOString(),
+        'App Version: ' + this.version,
+        'LocalSend Service Version: ' + (this.lsVersion || 'not probed yet'),
+        'Video Format: ' + (this.getRemuxEnabled() ? 'MP4' : 'Original (.ts)'),
+        'Verbose Logging: ' + (this.getDebugLogEnabled() ? 'on' : 'off'),
+        'Stock Clips: ' + sc.stockCount + ' / ' + sc.stockMax + ' (' + recordings.formatBytes(sc.stockBytes) + ')',
+        'Kept Archive: ' + (sc.keptAvailable ? (sc.keptCount + ' clips') : 'not present'),
+        'Staging Dir: ' + this.tmpDir + (tmpFree >= 0 ? (' (free: ' + recordings.formatBytes(tmpFree) + ')') : ''),
+        'Data Dir Free: ' + (dataFree >= 0 ? recordings.formatBytes(dataFree) : 'unknown'),
+        '',
+        '--- App Log (dashcam_sender.log) ---',
+        appTail || '(empty)',
+        ''
+    ].join('\n');
+
+    try {
+        mkdirpSync(this.tmpDir);
+        var uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+        var tmpPath = path.join(this.tmpDir, 'dashcam_sender_' + uid + '_log_' + Date.now() + '.txt');
+        fs.writeFileSync(tmpPath, report, { encoding: 'utf8', mode: 0o640 });
+        return this.openSendForLog(tmpPath, 'dashcam_sender_log_' + stamp + '.txt', Buffer.byteLength(report, 'utf8'));
+    } catch (err) {
+        this.log.warn('onSendDiagnosticLog failed: ' + formatErrDetail(err));
+        return this.showStatusPopup('Log Unavailable', 'Could not prepare the diagnostic log right now.');
+    }
+};
 
 DashcamUIController.prototype.renderSettings = function () {
     var ui = this.ui;
@@ -1749,6 +2019,18 @@ DashcamUIController.prototype.renderSettings = function () {
         Text2ndRow: sc.stockCount > 0 ? 'Clear all ' + sc.stockCount + ' Drive Recorder videos' : 'No recordings saved'
     });
     ui.enabled('SET_DELETE_ALL', sc.stockCount > 0);
+
+    ui.cells('SET_DEBUG_LOG', 0, {
+        Text1stRow: 'Diagnostic Logging',
+        Text2ndRow: this.getDebugLogEnabled()
+            ? 'On · Detailed activity saved for troubleshooting'
+            : 'Off · Basic errors only'
+    });
+
+    ui.cells('SET_SEND_LOG', 0, {
+        Text1stRow: 'Send Diagnostic Log',
+        Text2ndRow: 'Send troubleshooting log to your phone'
+    });
 
     ui.cells('SET_ABOUT', 0, {
         Text1stRow: 'About',

@@ -651,10 +651,12 @@ test('ui_controller: browse, thumbnail preview, play, send MP4 + cleanup + delet
         assert(ui.textMap.LIST_SUMMARY.indexOf('1 / 10 recordings') === 0);
         assert(closedClients >= 1);
         assert.deepStrictEqual(ui.closedStates, ['SEND_DONE_POPUP']);
-        // Verify friendlySendError never leaks raw Node/OS errors
+        // Verify friendlySendError never leaks raw Node/OS errors and maps EDQUOT cleanly
         var leaked = uiMod.friendlySendError(new Error('EACCES: permission denied, open /tmp/secret'));
         assert.strictEqual(leaked.indexOf('EACCES'), -1);
         assert.strictEqual(leaked.indexOf('/tmp/secret'), -1);
+        var quotaErr = uiMod.friendlySendError(new Error('EDQUOT: disk quota exceeded, write'));
+        assert.strictEqual(quotaErr, 'Not enough temporary space on the car to prepare this video.');
         rmrf(root);
         rmrf(tmpDir);
     }).catch(function (err) {
@@ -849,13 +851,18 @@ test('ui_controller: multi-select picks subset, sends original .ts by default vi
     };
     MockMultiClient.prototype.close = function () { this.connected = false; };
 
+    var copyCalled = 0;
     var ctrl = new uiMod.DashcamUIController({
         ui: ui,
         settings: createFakeSettings(), // defaults to remuxMp4: false (.ts)
         player: null,
         localsend: {
-            probeService: function () { return Promise.resolve({ available: true, version: '0.2.4', compatible: true }); },
+            probeService: function () { return Promise.resolve({ available: true, version: '0.2.5', compatible: true }); },
             LocalSendClient: MockMultiClient
+        },
+        copyFn: function () {
+            copyCalled++;
+            return Promise.reject(new Error('copyFn should not be called for zero-copy .ts send'));
         },
         scanOpts: { stockDir: root, keptDir: '' },
         tmpDir: tmpDir
@@ -881,17 +888,21 @@ test('ui_controller: multi-select picks subset, sends original .ts by default vi
     }).then(function () {
         return ui.click('SND_PEER_0');
     }).then(function () {
+        assert.strictEqual(copyCalled, 0, 'original .ts send must be zero-copy');
+        assert.strictEqual(fs.readdirSync(tmpDir).length, 0, 'zero temp files created for .ts send');
         assert.strictEqual(multiCalls.length, 1);
         assert.strictEqual(multiCalls[0].files.length, 2);
         assert.strictEqual(multiCalls[0].files[0].exists, true);
         assert.strictEqual(multiCalls[0].files[1].exists, true);
+        assert(multiCalls[0].files[0].path.indexOf(root) === 0, 'must pass original recording path directly');
         assert(multiCalls[0].files[0].title.endsWith('.ts'), 'default export must be .ts');
         assert.strictEqual(multiCalls[0].files[0].mimeType, 'video/mp2t');
         activeClient.emit('transfer_done', {
             transfer: { direction: 'out', state: 'done', peerAlias: 'My Phone', filesDone: 2, filesTotal: 2 }
         });
-        assert.strictEqual(fs.existsSync(multiCalls[0].files[0].path), false);
-        assert.strictEqual(fs.existsSync(multiCalls[0].files[1].path), false);
+        // Original .ts files MUST NOT be unlinked by staging cleanup!
+        assert.strictEqual(fs.existsSync(multiCalls[0].files[0].path), true, 'original .ts must survive transfer_done');
+        assert.strictEqual(fs.existsSync(multiCalls[0].files[1].path), true, 'original .ts must survive transfer_done');
         assert.strictEqual(ui.openStates[ui.openStates.length - 1], 'SEND_DONE_POPUP');
         assert.strictEqual(ui.textMap.BTN_DONE_DELETE, 'Delete Sent (2)');
         return ui.click('BTN_DONE_DELETE');
@@ -1282,7 +1293,7 @@ test('ui_controller: background send continuation finishes without popup & 409 b
 
     var ctrl = new uiMod.DashcamUIController({
         ui: ui,
-        settings: createFakeSettings({ remuxMp4: false }),
+        settings: createFakeSettings({ remuxMp4: true }),
         player: null,
         localsend: {
             isAvailable: function () { return Promise.resolve(true); },
@@ -1332,6 +1343,120 @@ test('ui_controller: background send continuation finishes without popup & 409 b
     });
 });
 
+test('ui_controller: sweeps legacy dataDir/tmp, checks /tmp space for MP4, and sends sanitized diagnostic log', function () {
+    var root = makeTempDir('ds-diag-rec-');
+    var dataDir = makeTempDir('ds-diag-data-');
+    var tmpDir = makeTempDir('ds-diag-tmp-');
+
+    // Seed legacy 0.1.4 <dataDir>/tmp leftover file and app log file
+    var legacyTmp = path.join(dataDir, 'tmp');
+    fs.mkdirSync(legacyTmp, { recursive: true });
+    fs.writeFileSync(path.join(legacyTmp, 'dashcam_sender_12300_old_0.ts.part'), Buffer.alloc(1024));
+    fs.writeFileSync(path.join(dataDir, 'dashcam_sender.log'), '2026-12-18T14:00:00Z WARN test-send-failure-marker\n', 'utf8');
+
+    var c1 = path.join(root, '03.10.2025_11_52_49_Event');
+    fs.mkdirSync(c1);
+    var tsPath = path.join(c1, '20251003_115250(20sec)_DriveRecorder_Event_all_cameras.ts');
+    fs.writeFileSync(tsPath, buildSyntheticH264Ts());
+
+    var ui = createFakeUi();
+    var sentLogs = [];
+    var activeClient = null;
+    function MockDiagClient() {
+        EventEmitter.call(this);
+        this.connected = false;
+        activeClient = this;
+    }
+    MockDiagClient.prototype = Object.create(EventEmitter.prototype);
+    MockDiagClient.prototype.start = function () {
+        var self = this;
+        this.connected = true;
+        setImmediate(function () { self.emit('connected'); });
+    };
+    MockDiagClient.prototype.startDiscovery = function () {
+        return Promise.resolve({
+            ok: true,
+            state: { active: true, discovering: true, peers: [{ id: 'P1', alias: 'My iPhone', deviceModel: 'iPhone' }] }
+        });
+    };
+    MockDiagClient.prototype.stopDiscovery = function () { return Promise.resolve({ ok: true }); };
+    MockDiagClient.prototype.sendFile = function (peerId, fp, meta) {
+        sentLogs.push({ peerId: peerId, path: fp, meta: meta, content: fs.readFileSync(fp, 'utf8') });
+        return Promise.resolve({ ok: true });
+    };
+    MockDiagClient.prototype.close = function () { this.connected = false; };
+
+    var simulatedFree = 10 * 1024 * 1024; // 10 MB (< 32 MB headroom)
+    var remuxCalls = 0;
+    var ctrl = new uiMod.DashcamUIController({
+        ui: ui,
+        settings: createFakeSettings({ remuxMp4: true }),
+        player: null,
+        localsend: {
+            probeService: function () { return Promise.resolve({ available: true, version: '0.2.5', compatible: true }); },
+            LocalSendClient: MockDiagClient
+        },
+        getFreeBytesFn: function () { return simulatedFree; },
+        remuxFn: function () { remuxCalls++; return Promise.resolve({ outputBytes: 100 }); },
+        scanOpts: { stockDir: root, keptDir: '' },
+        dataDir: dataDir,
+        tmpDir: tmpDir
+    });
+    ctrl.init();
+
+    // 1. Legacy <dataDir>/tmp cleaned up on startup
+    assert.strictEqual(fs.existsSync(legacyTmp), false, 'legacy <dataDir>/tmp should be removed on startup');
+
+    // 2. MP4 pre-flight space check refuses cleanly when /tmp free space is below headroom
+    return ui.click('REC_0').then(function () {
+        return ui.click('BTN_DET_SEND');
+    }).then(function () {
+        return new Promise(function (r) { setTimeout(r, 30); });
+    }).then(function () {
+        return ui.click('SND_PEER_0');
+    }).then(function () {
+        assert.strictEqual(remuxCalls, 0, 'must not start remux when /tmp free space is insufficient');
+        assert(/Not enough temporary space/.test(ui.textMap.SND_STATUS));
+        ctrl.closeSendSession(true);
+
+        // 3. Toggle Diagnostic Logging & send diagnostic log from Settings
+        return ui.click('BTN_SETTINGS');
+    }).then(function () {
+        assert(/Off/.test(ui.cellsMap.SET_DEBUG_LOG.Text2ndRow));
+        return ui.click('SET_DEBUG_LOG');
+    }).then(function () {
+        assert(/On/.test(ui.cellsMap.SET_DEBUG_LOG.Text2ndRow));
+        return ui.click('SET_SEND_LOG');
+    }).then(function () {
+        assert.strictEqual(ui.openStates[ui.openStates.length - 1], 'SEND_SCREEN');
+        assert.strictEqual(ui.visibleMap.BTN_SND_FORMAT, false, 'Video Format must be hidden when sending log');
+        return new Promise(function (r) { setTimeout(r, 30); });
+    }).then(function () {
+        return ui.click('SND_PEER_0');
+    }).then(function () {
+        assert.strictEqual(sentLogs.length, 1);
+        assert.strictEqual(sentLogs[0].meta.mimeType, 'text/plain');
+        assert(sentLogs[0].content.indexOf('test-send-failure-marker') >= 0);
+        assert(sentLogs[0].content.indexOf('Verbose Logging: on') >= 0);
+
+        activeClient.emit('transfer_done', {
+            transfer: { direction: 'out', state: 'done', peerAlias: 'My iPhone' }
+        });
+        assert.strictEqual(fs.existsSync(sentLogs[0].path), false, 'temp log file must be unlinked after send');
+        assert.strictEqual(fs.existsSync(tsPath), true, 'video recording must remain untouched');
+        assert.strictEqual(ui.openStates[ui.openStates.length - 1], 'STATUS_POPUP', 'log send must open STATUS_POPUP, not delete prompt');
+        assert.strictEqual(ui.textMap.ST_POP_TITLE, 'Diagnostic Log Sent');
+        rmrf(root);
+        rmrf(dataDir);
+        rmrf(tmpDir);
+    }).catch(function (err) {
+        rmrf(root);
+        rmrf(dataDir);
+        rmrf(tmpDir);
+        throw err;
+    });
+});
+
 /* ---------------- 6. Built Package Verification ---------------- */
 
 test('package: built .tgz has startUpGroups [929], toolbar PNGs, native playback XML, no oap-sdk', function () {
@@ -1357,7 +1482,7 @@ test('package: built .tgz has startUpGroups [929], toolbar PNGs, native playback
     assert.strictEqual(pkg.license, 'MIT');
     assert.strictEqual(pkg.mguAppStartType, 'manually');
     assert.deepStrictEqual(pkg.oapAppSettings.startUpGroups, [929]);
-    assert.strictEqual(appSpec.requires && appSpec.requires['mgu-localsend'], '0.2.4');
+    assert.strictEqual(appSpec.requires && appSpec.requires['mgu-localsend'], '0.2.5');
     assert.strictEqual(appSpec.settings[0].key, 'remuxMp4');
     assert.strictEqual(appSpec.settings[0].default, false);
 
