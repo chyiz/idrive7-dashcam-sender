@@ -1,6 +1,6 @@
 {
   "name": "idrive7-dashcam-sender",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "license": "MIT",
   "scripts": {
