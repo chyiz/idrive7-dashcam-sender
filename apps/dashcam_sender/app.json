@@ -2,7 +2,7 @@
   "id": "dashcam_sender",
   "title": "Dashcam Sender",
   "description": "Play BMW Drive Recorder videos on iDrive, convert to phone-ready MP4, send wirelessly via LocalSend, and manage saved clips.",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "startType": "manually",
   "license": "GPL-3.0-only",
   "vendor": "chyiz",
