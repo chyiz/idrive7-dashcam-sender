@@ -46,18 +46,25 @@
 
 ### 1. Browse & Preview Saved Drive Recorder Clips
 
-Open **Dashcam Sender** to view all saved BMW Drive Recorder clips newest-first with a live storage counter (`N / 10 recordings`), camera thumbnail preview on the right, and quick shortcuts for **Send All Recordings** and **Select Recordings**.
-
-- Click any recording to open **Recording Details**, where you can **Play Video** full-screen on iDrive (with Play/Pause, Previous/Next, and timeline scrubbing), switch **Camera View**, **Send to Phone**, or **Delete Recording**.
-- Use **Select Recordings** to check off multiple clips to send or delete in one batch.
+Open **Dashcam Sender** to view all saved BMW Drive Recorder clips newest-first with a live storage counter (`N / 10 recordings`) and camera thumbnail preview on the right. Scroll below the clip list for **Send All Recordings**, **Select Recordings** (batch send or delete), **Refresh Recordings**, and **Settings**.
 
 <p align="center">
   <img src="docs/images/library.png" alt="Dashcam Sender recording library with live preview on BMW iDrive 7" width="100%" />
   <br />
-  <em><strong>Recording Library:</strong> Browse Drive Recorder clips with live camera preview, storage counter, batch selection, and one-tap Send All.</em>
+  <em><strong>Recording Library:</strong> Browse saved Drive Recorder clips newest-first with a storage counter and live camera preview.</em>
 </p>
 
-### 2. Send Recordings Wirelessly to Your Phone or Laptop
+### 2. Play or Manage Individual Recordings
+
+Select any recording to open **Recording Details**, where you can **Play Video** full-screen on iDrive (with Play/Pause, Previous/Next, and timeline scrubbing), switch **Camera View** (when multiple camera angles are saved), **Send to Phone**, or **Delete Recording**.
+
+<p align="center">
+  <img src="docs/images/detail.png" alt="Dashcam Sender Recording Details screen on BMW iDrive 7" width="100%" />
+  <br />
+  <em><strong>Recording Details:</strong> Play any clip full-screen on iDrive, export it to your phone, or delete it from the car.</em>
+</p>
+
+### 3. Send Recordings Wirelessly to Your Phone or Laptop
 
 1. Connect your phone or laptop to the car's Wi-Fi (or Wireless CarPlay) and open **LocalSend**.
 2. Choose a single recording, pick multiple clips via **Select Recordings**, or tap **Send All Recordings** to open **Send to Phone**.
@@ -67,7 +74,7 @@ Open **Dashcam Sender** to view all saved BMW Drive Recorder clips newest-first 
 <p align="center">
   <img src="docs/images/send.png" alt="Dashcam Sender Send to Phone screen on BMW iDrive 7" width="100%" />
   <br />
-  <em><strong>Send to Phone:</strong> Toggle Original (.ts) or MP4 format and send one or multiple Drive Recorder videos directly to your phone over car Wi-Fi.</em>
+  <em><strong>Send to Phone:</strong> Choose Original (.ts) or MP4 format and tap a nearby phone or laptop to transfer over car Wi-Fi.</em>
 </p>
 
 ---
