@@ -42,6 +42,16 @@
     "de.bmw.infrastructure.VehicleCondition": {
       "_optional": "Stop active playback and transfers when the car turns off",
       "VehicleCondition": "s"
+    },
+    "de.bmw.infotainment.hmi.hmicontext.HMIContext": {
+      "_optional": "Detect active iDrive display language automatically",
+      "_instances": "HMI_CID",
+      "currentDisplayLanguage": "rs"
+    },
+    "de.bmw.infotainment.hmi.hmicontext2.HMIContext2": {
+      "_optional": "Fallback iDrive display language detection",
+      "_instances": "1",
+      "currentDisplayLanguage": "rs"
     }
   },
   "screens": [
@@ -164,6 +174,7 @@
       "parentState": "MAIN",
       "items": [
         ["header", "SET_HDR", "Settings"],
+        ["tworow", "SET_LANGUAGE", "Language"],
         ["tworow", "SET_REMUX", "Convert to MP4"],
         ["tworow", "SET_SOURCE", "Recording Source", {"2": 0}],
         ["tworow", "SET_STORAGE", "Storage"],
@@ -256,6 +267,14 @@
   "settings": [
     { "key": "remuxMp4", "label": "Convert to MP4", "type": "bool", "default": false, "reset": "ts-default-1", "hidden": true },
     { "key": "includeKept", "label": "Include Kept Clips", "type": "bool", "default": false, "hidden": true },
-    { "key": "debugLog", "label": "Diagnostic Logging", "type": "bool", "default": false, "hidden": true }
+    { "key": "debugLog", "label": "Diagnostic Logging", "type": "bool", "default": false, "hidden": true },
+    {
+      "key": "language",
+      "label": "Language",
+      "type": "choice",
+      "default": "auto",
+      "options": [["auto", "Auto (iDrive)"], ["en", "English"], ["zh-CN", "简体中文"]],
+      "hidden": true
+    }
   ]
 }

@@ -22,6 +22,8 @@ var tsRemux = require(path.join(APP_DIR, 'ts_remux'));
 var h264Cavlc = require(path.join(APP_DIR, 'h264_cavlc'));
 var playerMod = require(path.join(APP_DIR, 'player'));
 var uiMod = require(path.join(APP_DIR, 'ui_controller'));
+var i18n = require(path.join(APP_DIR, 'i18n'));
+var hmiTextMod = require(path.resolve(__dirname, '..', 'vendor', 'mgu-kit', 'runtime', 'hmi_text'));
 
 var passed = 0;
 var failed = 0;
@@ -171,6 +173,17 @@ function createFakeUi() {
     var comps = Object.create(null);
     var registeredResources = [];
     var rhmiUpdates = [];
+    var stringBundleState = Object.create(null);
+    var stringBundlePatches = [];
+    var fakeStringBundle = {
+        strings: stringBundleState,
+        patches: stringBundlePatches,
+        setStrings: function (map) {
+            stringBundlePatches.push(Object.assign({}, map));
+            Object.keys(map || {}).forEach(function (k) { stringBundleState[k] = map[k]; });
+            return Promise.resolve();
+        }
+    };
 
     function getComp(name) {
         if (!comps[name]) {
@@ -178,6 +191,7 @@ function createFakeUi() {
             ee.values = Object.create(null);
             ee.id = Object.keys(comps).length + 1;
             ee.getId = function () { return ee.id; };
+            ee.getStringBundle = function () { return fakeStringBundle; };
             ee.setValue = function (a, b, c, d) {
                 if (arguments.length === 3) {
                     ee.values[a] = { argc: 3, val: b, type: c };
@@ -213,13 +227,25 @@ function createFakeUi() {
         closedStates: closedStates,
         registeredResources: registeredResources,
         rhmiUpdates: rhmiUpdates,
+        stringBundle: fakeStringBundle,
         rhmi: {
             getResourceBundle: function () { return rb; },
             update: function (arr) { rhmiUpdates.push(arr); return Promise.resolve(); }
         },
         comp: getComp,
         text: function (name, val) { textMap[name] = val; return Promise.resolve(); },
-        cells: function (name, row, obj) { cellsMap[name] = Object.assign({}, obj); return Promise.resolve(); },
+        cells: function (name, row, obj) {
+            cellsMap[name] = Object.assign({}, obj);
+            var c = getComp(name);
+            Object.keys(obj || {}).forEach(function (k) {
+                if (row === null || row === undefined) {
+                    c.setValue(k, obj[k], 'Text');
+                } else {
+                    c.setValue(row, k, obj[k], 'Text');
+                }
+            });
+            return Promise.resolve();
+        },
         visible: function (name, on) { visibleMap[name] = !!on; return Promise.resolve(); },
         enabled: function (name, on) { enabledMap[name] = !!on; return Promise.resolve(); },
         checked: function (name, on) { checkedMap[name] = !!on; return Promise.resolve(); },
@@ -1498,6 +1524,334 @@ test('package: built .tgz has startUpGroups [929], toolbar PNGs, native playback
         'VideoWidgetFrontInterruptExclusive'
     );
     assert(manifest.proxies['org.genivi.am.commandinterface.CommandControl']);
+    assert(manifest.proxies['de.bmw.infotainment.hmi.hmicontext.HMIContext'], 'missing optional HMIContext proxy');
+    assert.strictEqual(manifest.proxies['de.bmw.infotainment.hmi.hmicontext.HMIContext'].instances, 'HMI_CID');
+    assert(manifest.proxies['de.bmw.infotainment.hmi.hmicontext2.HMIContext2'], 'missing optional HMIContext2 proxy');
+
+    // Verify i18n bundle assets and RHMI 1024-string budget
+    assert(listing.some(function (l) { return l.endsWith('/i18n.js'); }), 'missing i18n.js in bundle');
+    assert(listing.some(function (l) { return l.endsWith('/locales/zh-CN.json'); }), 'missing locales/zh-CN.json in bundle');
+    assert(listing.indexOf('package/rhmiData/variantGroups/Common/texts/zh_CN.json') >= 0, 'missing zh_CN.json');
+    assert(listing.indexOf('package/rhmiData/variantGroups/Common/texts/zh_yue_Hans_CN.json') >= 0, 'missing zh_yue_Hans_CN.json');
+
+    var enStrings = JSON.parse(cp.execFileSync('tar', ['-xOzf', tgzPath, 'package/rhmiData/variantGroups/Common/texts/en_GB.json'], { encoding: 'utf8' }));
+    var zhStrings = JSON.parse(cp.execFileSync('tar', ['-xOzf', tgzPath, 'package/rhmiData/variantGroups/Common/texts/zh_CN.json'], { encoding: 'utf8' }));
+    var yueStrings = JSON.parse(cp.execFileSync('tar', ['-xOzf', tgzPath, 'package/rhmiData/variantGroups/Common/texts/zh_yue_Hans_CN.json'], { encoding: 'utf8' }));
+    assert(Object.keys(enStrings).length < 1024, 'RHMI string bundle must stay under 1024');
+    assert.strictEqual(Object.keys(zhStrings).length, Object.keys(enStrings).length);
+    assert.deepStrictEqual(yueStrings, zhStrings, 'zh_yue_Hans_CN.json must match zh_CN.json');
+    assert.strictEqual(zhStrings.SID_DASHCAM_SENDER_MAIN_TITLE, '行车记录仪快传');
+    assert.strictEqual(zhStrings.SID_DASHCAM_SENDER_PLAYBACK_SPEEDLOCK, '仅在驻车时可播放视频。');
+    assert.strictEqual(zhStrings.SID_DASHCAM_SENDER_SETTINGS_TITLE, '设置');
+});
+
+/* ---------------- 7. Localization (i18n) & UTF-8 Safety Tests ---------------- */
+
+test('i18n: language resolution priority (HMIContext > HMIContext2 > --currentLanguage > en) and manual override', function () {
+    // CLI parser handles both space-separated and equals-separated forms
+    var cliZh = i18n.parseCliLanguage(['node', 'app.js', '--currentLanguage', 'zh_CN']);
+    assert(cliZh && cliZh.valid && cliZh.appLang === 'zh-CN' && cliZh.source === 'CLI');
+    var cliYue = i18n.parseCliLanguage(['node', 'app.js', '--currentLanguage=zh_yue_Hans_CN']);
+    assert(cliYue && cliYue.valid && cliYue.appLang === 'zh-CN' && cliYue.source === 'CLI');
+    var cliEn = i18n.parseCliLanguage(['node', 'app.js', '--currentLanguage', 'en_US']);
+    assert(cliEn && cliEn.valid && cliEn.appLang === 'en');
+    var cliTw = i18n.parseCliLanguage(['node', 'app.js', '--currentLanguage', 'zh_TW']);
+    assert(cliTw && cliTw.valid && cliTw.appLang === 'en');
+
+    // BMW numeric & enum decoding
+    assert.strictEqual(i18n.parseHmiLanguage(11).appLang, 'zh-CN');
+    assert.strictEqual(i18n.parseHmiLanguage(26).appLang, 'zh-CN');
+    assert.strictEqual(i18n.parseHmiLanguage({ name: 'CHINESISCH_SIMPLE' }).appLang, 'zh-CN');
+    assert.strictEqual(i18n.parseHmiLanguage({ value: 26 }).appLang, 'zh-CN');
+    assert.strictEqual(i18n.parseHmiLanguage(0).valid, false);
+    assert.strictEqual(i18n.parseHmiLanguage(255).valid, false);
+    assert.strictEqual(i18n.parseHmiLanguage('SIGNAL_UNGUELTIG').valid, false);
+
+    // Priority: valid HMIContext > valid HMIContext2 > valid CLI > en
+    var hmiEn = Object.assign({ source: 'HMIContext' }, i18n.parseHmiLanguage('ENGLISCH__US'));
+    var hmiInvalid = Object.assign({ source: 'HMIContext' }, i18n.parseHmiLanguage('SIGNAL_UNGUELTIG'));
+    var hmi2Zh = Object.assign({ source: 'HMIContext2' }, i18n.parseHmiLanguage('CHINESISCH_SIMPLE'));
+
+    assert.strictEqual(i18n.resolveLanguage('auto', i18n.chooseDetectedLanguage({ cli: cliZh })), 'zh-CN');
+    assert.strictEqual(i18n.resolveLanguage('auto', i18n.chooseDetectedLanguage({ hmicontext: hmiInvalid, cli: cliZh })), 'zh-CN');
+    assert.strictEqual(i18n.resolveLanguage('auto', i18n.chooseDetectedLanguage({ hmicontext: hmiInvalid, hmicontext2: hmi2Zh, cli: cliEn })), 'zh-CN');
+    assert.strictEqual(i18n.resolveLanguage('auto', i18n.chooseDetectedLanguage({ hmicontext: hmiEn, hmicontext2: hmi2Zh, cli: cliZh })), 'en');
+    assert.strictEqual(i18n.resolveLanguage('auto', null), 'en');
+
+    // Manual override beats all auto-detected sources
+    assert.strictEqual(i18n.resolveLanguage('zh-CN', hmiEn), 'zh-CN');
+    assert.strictEqual(i18n.resolveLanguage('en', hmi2Zh), 'en');
+    assert.strictEqual(i18n.resolveLanguage('en', cliZh), 'en');
+});
+
+test('i18n: zh-CN locale catalog covers every static RHMI string and every runtime tr() key', function () {
+    var repoRoot = path.resolve(__dirname, '..');
+    var appSpec = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
+    var tgzPath = path.join(repoRoot, 'dist', 'dashcam_sender@' + appSpec.version + '.tgz');
+    var enStrings = JSON.parse(cp.execFileSync('tar', ['-xOzf', tgzPath, 'package/rhmiData/variantGroups/Common/texts/en_GB.json'], { encoding: 'utf8' }));
+    var cat = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'locales', 'zh-CN.json'), 'utf8'));
+
+    // Every static non-empty RHMI string (except 00:00 timer placeholders) must exist in rhmi map
+    var missingRhmi = [];
+    Object.keys(enStrings).forEach(function (sid) {
+        if (sid.indexOf('SID_CN_DYNAMIC_') === 0) return;
+        var val = enStrings[sid];
+        if (!val || val === '00:00') return;
+        if (!Object.prototype.hasOwnProperty.call(cat.rhmi, val)) {
+            missingRhmi.push(sid + '=' + JSON.stringify(val));
+        }
+    });
+    assert.deepStrictEqual(missingRhmi, [], 'Missing zh-CN rhmi entries: ' + missingRhmi.join(', '));
+
+    // Every tr() / _t() / _setSendStatus() key in ui_controller.js must exist in runtime map
+    var uiSrc = fs.readFileSync(path.join(APP_DIR, 'ui_controller.js'), 'utf8');
+    var keyRe = /(?:_t|_setSendStatus|i18n\.tr\([^,]+,)\s*\(?\s*'([a-z0-9_.]+)'/gi;
+    var m;
+    var missingRuntime = [];
+    while ((m = keyRe.exec(uiSrc)) !== null) {
+        var k = m[1];
+        if (k.slice(-1) === '.') continue; // dynamic prefix like 'peer.type.'
+        if (!Object.prototype.hasOwnProperty.call(cat.runtime, k)) {
+            missingRuntime.push(k);
+        }
+    }
+    assert.deepStrictEqual(missingRuntime, [], 'Missing zh-CN runtime keys: ' + missingRuntime.join(', '));
+});
+
+test('i18n: live switching via SETTINGS & HMIContext, UTF-8 StringId safety, and HmiText slot budget < 128', function () {
+    var root = makeTempDir('ds-i18n-rec-');
+    var tmpDir = makeTempDir('ds-i18n-tmp-');
+    for (var ci = 1; ci <= 10; ci++) {
+        var day = (ci < 10 ? '0' : '') + ci;
+        var kind = ci % 2 === 0 ? 'Crash' : 'Event';
+        var dir = path.join(root, day + '.10.2025_14_30_00_' + kind);
+        fs.mkdirSync(dir);
+        fs.writeFileSync(path.join(dir, '202510' + day + '_143000(20sec)_DriveRecorder_' + kind + '_front.ts'), buildSyntheticH264Ts());
+        fs.writeFileSync(path.join(dir, '202510' + day + '_143000(20sec)_DriveRecorder_' + kind + '_rear.ts'), buildSyntheticH264Ts());
+        fs.writeFileSync(path.join(dir, '202510' + day + '_143000(20sec)_DriveRecorder_' + kind + '_front.jpg'), Buffer.from([0xff, 0xd8, 0xff]));
+    }
+
+    var repoRoot = path.resolve(__dirname, '..');
+    var appSpec = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'app.json'), 'utf8'));
+    var tgzPath = path.join(repoRoot, 'dist', 'dashcam_sender@' + appSpec.version + '.tgz');
+    var enStrings = JSON.parse(cp.execFileSync('tar', ['-xOzf', tgzPath, 'package/rhmiData/variantGroups/Common/texts/en_GB.json'], { encoding: 'utf8' }));
+
+    // Strict UTF-8 RHMI mock backed by real HmiText: fails immediately if ANY non-ASCII is written as raw 'Text'!
+    var hmiText = new hmiTextMod.HmiText();
+    var bundleStrings = Object.assign({}, enStrings);
+    var bundlePatches = 0;
+    var rawAsciiViolations = [];
+    var comps = Object.create(null);
+    var clickHandlers = Object.create(null);
+    var bundle = {
+        setStrings: function (map) {
+            bundlePatches++;
+            Object.keys(map || {}).forEach(function (k) { bundleStrings[k] = map[k]; });
+            return Promise.resolve();
+        }
+    };
+    function getStrictComp(name) {
+        if (!comps[name]) {
+            var ee = new EventEmitter();
+            ee.values = Object.create(null);
+            ee.id = Object.keys(comps).length + 1;
+            ee.getId = function () { return ee.id; };
+            ee.getStringBundle = function () { return bundle; };
+            if (name === 'SETTINGS_TITLE') {
+                ee._uiDescription = { rows: [{ Text: { value: 'SID_DASHCAM_SENDER_SETTINGS_TITLE', type: 'StringId' } }] };
+            } else if (name === 'MAIN_TITLE') {
+                ee._uiDescription = { rows: [{ Text: { value: 'SID_DASHCAM_SENDER_MAIN_TITLE', type: 'StringId' } }] };
+            }
+            ee.setValue = function (a, b, c, d) {
+                var cell, val, type, argc = arguments.length;
+                if (argc === 3) { cell = a; val = b; type = c; }
+                else { cell = b; val = c; type = d; }
+                if (type === 'Text' && /[^\x20-\x7e]/.test(String(val))) {
+                    rawAsciiViolations.push(name + '.' + cell + '=' + val);
+                }
+                ee.values[cell] = { argc: argc, val: val, type: type };
+                return Promise.resolve();
+            };
+            comps[name] = ee;
+        }
+        return comps[name];
+    }
+    function readResolvedText(name, cell) {
+        var entry = getStrictComp(name).values[cell || 'Text'];
+        if (!entry) return '';
+        return entry.type === 'StringId' ? (bundleStrings[entry.val] || '') : String(entry.val);
+    }
+
+    var strictUi = {
+        rhmi: {
+            getResourceBundle: function () { return { getResourceHandle: function () { return null; }, createResourceHandles: function () { return Promise.resolve([]); } }; },
+            update: function () { return Promise.resolve(); }
+        },
+        comp: getStrictComp,
+        text: function (name, text, row, cell) {
+            return hmiText.set(getStrictComp(name), name, row || 0, cell || 'Text', text);
+        },
+        cells: function (name, row, obj) {
+            var c = getStrictComp(name);
+            return Promise.all(Object.keys(obj).map(function (k) {
+                return hmiText.set(c, name, row, k, obj[k]);
+            }));
+        },
+        visible: function () { return Promise.resolve(); },
+        enabled: function () { return Promise.resolve(); },
+        checked: function () { return Promise.resolve(); },
+        onClick: function (name, fn) { clickHandlers[name] = fn; },
+        onVisible: function () {},
+        open: function () { return Promise.resolve(); },
+        close: function () { return Promise.resolve(); },
+        click: function (name) { return Promise.resolve(clickHandlers[name]()); }
+    };
+
+    var activeClient = null;
+    function MockI18nClient() {
+        EventEmitter.call(this);
+        this.connected = false;
+        activeClient = this;
+    }
+    MockI18nClient.prototype = Object.create(EventEmitter.prototype);
+    MockI18nClient.prototype.start = function () {
+        var self = this;
+        this.connected = true;
+        setImmediate(function () { self.emit('connected'); });
+    };
+    MockI18nClient.prototype.startDiscovery = function () {
+        return Promise.resolve({
+            ok: true,
+            state: {
+                active: true,
+                peers: [
+                    { id: 'P1', alias: '小明 iPhone', deviceModel: 'iPhone', trusted: true },
+                    { id: 'P2', alias: 'iPad', deviceType: 'tablet' },
+                    { id: 'P3', alias: 'MacBook', deviceType: 'desktop' },
+                    { id: 'P4', alias: 'Android', deviceType: 'mobile' },
+                    { id: 'P5', alias: 'Browser', deviceType: 'web' }
+                ]
+            }
+        });
+    };
+    MockI18nClient.prototype.stopDiscovery = function () { return Promise.resolve({ ok: true }); };
+    MockI18nClient.prototype.close = function () { this.connected = false; };
+
+    var settings = createFakeSettings({ language: 'auto' });
+    var fakePlayer = new EventEmitter();
+    fakePlayer.playerState = 'PLAYER_STATE_PLAY';
+    fakePlayer.play = function () { return Promise.resolve(true); };
+    fakePlayer.stop = function () { return Promise.resolve(); };
+
+    var ctrl = new uiMod.DashcamUIController({
+        ui: strictUi,
+        settings: settings,
+        player: fakePlayer,
+        localsend: {
+            probeService: function () { return Promise.resolve({ available: true, version: '0.2.5', compatible: true }); },
+            LocalSendClient: MockI18nClient
+        },
+        cliLanguage: i18n.parseCliLanguage(['node', 'app.js', '--currentLanguage', 'en_US']),
+        baseSidStrings: enStrings,
+        scanOpts: { stockDir: root, keptDir: '' },
+        tmpDir: tmpDir
+    });
+    ctrl.init();
+
+    // Starts in English (CLI en_US); wait a microtask for async HmiText StringBundle writes
+    assert.strictEqual(ctrl.getActiveLang(), 'en');
+    return new Promise(function (r) { setTimeout(r, 15); }).then(function () {
+        assert(readResolvedText('LIST_SUMMARY').indexOf('10 / 10 recordings') === 0);
+
+        // Live HMIContext reports Simplified Chinese -> immediately switches without restart!
+        ctrl.setDetectedLanguage('hmicontext', 'CHINESISCH_SIMPLE');
+        return new Promise(function (r) { setTimeout(r, 20); });
+    }).then(function () {
+        assert.strictEqual(ctrl.getActiveLang(), 'zh-CN');
+        assert.strictEqual(bundleStrings.SID_DASHCAM_SENDER_MAIN_TITLE, '行车记录仪快传');
+        assert.strictEqual(bundleStrings.SID_DASHCAM_SENDER_SETTINGS_TITLE, '设置');
+        assert.strictEqual(getStrictComp('SETTINGS_TITLE').values.Text.type, 'StringId');
+        assert(readResolvedText('LIST_SUMMARY').indexOf('10 / 10 段录像') === 0);
+        assert(/2025年10月10日 · 14:30/.test(readResolvedText('REC_0', 'Text1stRow')));
+        assert(/碰撞录制 · 20秒/.test(readResolvedText('REC_0', 'Text2ndRow')));
+
+        // Cycle Language setting in SETTINGS: auto -> en -> zh-CN -> auto
+        return strictUi.click('BTN_SETTINGS');
+    }).then(function () {
+        assert.strictEqual(readResolvedText('SET_LANGUAGE', 'Text1stRow'), '语言');
+        assert.strictEqual(readResolvedText('SET_LANGUAGE', 'Text2ndRow'), '自动（跟随车机）');
+        return strictUi.click('SET_LANGUAGE'); // auto -> en
+    }).then(function () {
+        assert.strictEqual(settings.get('language'), 'en');
+        assert.strictEqual(ctrl.getActiveLang(), 'en');
+        assert.strictEqual(bundleStrings.SID_DASHCAM_SENDER_SETTINGS_TITLE, 'Settings');
+        assert.strictEqual(readResolvedText('SET_LANGUAGE', 'Text2ndRow'), 'English');
+        return strictUi.click('SET_LANGUAGE'); // en -> zh-CN
+    }).then(function () {
+        assert.strictEqual(settings.get('language'), 'zh-CN');
+        assert.strictEqual(ctrl.getActiveLang(), 'zh-CN');
+        assert.strictEqual(bundleStrings.SID_DASHCAM_SENDER_SETTINGS_TITLE, '设置');
+        assert.strictEqual(readResolvedText('SET_LANGUAGE', 'Text2ndRow'), '简体中文');
+
+        // Exercise EVERY screen and popup in zh-CN to measure worst-case HmiText slot usage & UTF-8 safety
+        return strictUi.click('SET_ABOUT');
+    }).then(function () {
+        assert(/行车记录仪快传/.test(readResolvedText('ABT_BODY')));
+        return strictUi.click('BTN_SELECT_MULTI');
+    }).then(function () {
+        assert(/已选 0 \/ 10 段/.test(readResolvedText('SEL_SUMMARY')));
+        return strictUi.click('SEL_0');
+    }).then(function () {
+        return strictUi.click('BTN_SEL_DELETE');
+    }).then(function () {
+        assert.strictEqual(readResolvedText('DELBAT_POP_TITLE'), '删除录像？');
+        return ctrl.onRecordingClick(0);
+    }).then(function () {
+        assert(/前摄像头/.test(readResolvedText('DET_META')));
+        assert.strictEqual(readResolvedText('BTN_DET_PLAY', 'Text1stRow'), '播放视频');
+        assert.strictEqual(readResolvedText('BTN_DET_CAM', 'Text1stRow'), '摄像头视角');
+        return strictUi.click('BTN_DET_PLAY');
+    }).then(function () {
+        // Verify TB_PLAY_PAUSE uses 3-arg StringId (NEVER raw 'Text' for Chinese '暂停'!)
+        var pp = getStrictComp('TB_PLAY_PAUSE').values.ToolbarText;
+        assert.strictEqual(pp.argc, 3, 'TB_PLAY_PAUSE ToolbarText must use 3-arg setValue');
+        assert.strictEqual(pp.type, 'StringId', 'Non-ASCII TB_PLAY_PAUSE ToolbarText must use StringId');
+        assert.strictEqual(readResolvedText('TB_PLAY_PAUSE', 'ToolbarText'), '暂停');
+        return strictUi.click('TB_SEND');
+    }).then(function () {
+        assert.strictEqual(readResolvedText('EXP_POP_TITLE'), '发送录像');
+        return strictUi.click('BTN_EXP_THIS');
+    }).then(function () {
+        return new Promise(function (r) { setTimeout(r, 30); });
+    }).then(function () {
+        assert.strictEqual(readResolvedText('SND_PEER_0', 'Text1stRow'), '小明 iPhone');
+        assert.strictEqual(readResolvedText('SND_PEER_0', 'Text2ndRow'), 'iPhone · 已信任');
+        assert.strictEqual(readResolvedText('SND_PEER_1', 'Text2ndRow'), '平板');
+        assert.strictEqual(readResolvedText('SND_PEER_2', 'Text2ndRow'), '电脑');
+        assert.strictEqual(readResolvedText('SND_PEER_3', 'Text2ndRow'), '手机');
+        assert.strictEqual(readResolvedText('SND_PEER_4', 'Text2ndRow'), '网页端');
+        // Verify Chinese friendlySendError
+        assert.strictEqual(uiMod.friendlySendError(new Error('Declined'), 'zh-CN'), '接收设备拒绝了本次传输。');
+        assert.strictEqual(uiMod.friendlySendError(new Error('EDQUOT'), 'zh-CN'), '车机临时空间不足，无法处理此视频。');
+
+        ctrl.promptDeleteCurrent('detail');
+        ctrl.promptDeleteAll();
+        ctrl._lastSentClips = [ctrl.scan.items[0]];
+        ctrl._lastSentPeerAlias = '小明 iPhone';
+        ctrl.openSendDonePopup();
+        ctrl.showStatusPopup('提示', '测试内容');
+
+        assert.deepStrictEqual(rawAsciiViolations, [], 'Raw non-ASCII Text writes detected: ' + rawAsciiViolations.join(', '));
+        assert(hmiText.slots.size < 128, 'HmiText dynamic slot budget exceeded: ' + hmiText.slots.size + '/128');
+        assert(bundlePatches >= 3, 'Expected StringBundle.setStrings patches on live language switches');
+        ctrl.closeSendSession(true);
+        rmrf(root);
+        rmrf(tmpDir);
+    }).catch(function (err) {
+        rmrf(root);
+        rmrf(tmpDir);
+        throw err;
+    });
 });
 
 /* ---------------- Runner ---------------- */

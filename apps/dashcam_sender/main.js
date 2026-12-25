@@ -9,6 +9,7 @@
  */
 var mgu = require('./kit/mgu');
 var localsend = require('./mgu_localsend_client');
+var i18n = require('./i18n');
 var NativeVideoPlayer = require('./player').NativeVideoPlayer;
 var DashcamUIController = require('./ui_controller').DashcamUIController;
 
@@ -41,20 +42,25 @@ mgu.run({
             log: log
         });
 
+        var cliLanguage = i18n.parseCliLanguage(process.argv);
+
         var ctrl = new DashcamUIController({
             ui: ui,
             settings: settings,
             player: player,
             localsend: localsend,
+            cliLanguage: cliLanguage,
             dataDir: ctx.dataDir || '',
             tmpDir: '/tmp',
             log: log,
-            version: (ctx.spec && ctx.spec.version) || '0.1.5'
+            version: (ctx.spec && ctx.spec.version) || '0.1.6'
         });
 
         ctrl.init();
 
         var vcSub = null;
+        var hmiLangSub = null;
+        var hmiLangSub2 = null;
         if (signals && typeof signals.watch === 'function') {
             signals.watch('de.bmw.infrastructure.VehicleCondition', '1', {
                 VehicleCondition: function (v) {
@@ -66,11 +72,29 @@ mgu.run({
             }, log).then(function (sub) {
                 vcSub = sub;
             }).catch(function () {});
+
+            signals.watch('de.bmw.infotainment.hmi.hmicontext.HMIContext', 'HMI_CID', {
+                currentDisplayLanguage: function (v) {
+                    ctrl.setDetectedLanguage('hmicontext', v);
+                }
+            }, log).then(function (sub) {
+                hmiLangSub = sub;
+            }).catch(function () {});
+
+            signals.watch('de.bmw.infotainment.hmi.hmicontext2.HMIContext2', '1', {
+                currentDisplayLanguage: function (v) {
+                    ctrl.setDetectedLanguage('hmicontext2', v);
+                }
+            }, log).then(function (sub) {
+                hmiLangSub2 = sub;
+            }).catch(function () {});
         }
 
         return {
             stop: function () {
                 try { if (vcSub && typeof vcSub.shutdown === 'function') vcSub.shutdown(); } catch (e) {}
+                try { if (hmiLangSub && typeof hmiLangSub.shutdown === 'function') hmiLangSub.shutdown(); } catch (e) {}
+                try { if (hmiLangSub2 && typeof hmiLangSub2.shutdown === 'function') hmiLangSub2.shutdown(); } catch (e) {}
                 try { ctrl.shutdown(); } catch (e) {}
             }
         };

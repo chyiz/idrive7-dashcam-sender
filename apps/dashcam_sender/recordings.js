@@ -94,7 +94,7 @@ function parseFolderName(name) {
     return null;
 }
 
-function formatDisplayDateTime(parsed, fallbackMs) {
+function formatDisplayDateTime(parsed, fallbackMs, lang) {
     var year, month, day, hour, min;
     if (parsed) {
         year = parsed.year;
@@ -109,6 +109,9 @@ function formatDisplayDateTime(parsed, fallbackMs) {
         day = d.getDate();
         hour = d.getHours();
         min = d.getMinutes();
+    }
+    if (lang === 'zh-CN') {
+        return year + '年' + month + '月' + day + '日 · ' + pad2(hour) + ':' + pad2(min);
     }
     var mon = MONTHS[Math.max(0, Math.min(11, month - 1))] || String(month);
     var ampm = hour >= 12 ? 'PM' : 'AM';
@@ -355,6 +358,8 @@ function scanDirectory(rootDir, sourceKind, canDelete) {
             kind: kind,         // 'Event' | 'Crash'
             kindLabel: kind === 'Crash' ? 'Automatic Crash' : 'Manual Event',
             timestampMs: sortMs,
+            parsedTime: parsed,
+            fallbackMs: latestMtime,
             displayTitle: displayTitle,
             exportStamp: exportStamp,
             durationSec: durationSec,
@@ -526,6 +531,7 @@ function deleteAllRecordings(list, opts) {
     var deleted = 0;
     var failed = 0;
     var firstError = '';
+    var firstErrorCode = '';
     for (var i = 0; i < list.length; i++) {
         if (!list[i].canDelete) continue;
         var res = deleteRecording(list[i], opts);
@@ -533,10 +539,13 @@ function deleteAllRecordings(list, opts) {
             deleted++;
         } else {
             failed++;
-            if (!firstError) firstError = res.message;
+            if (!firstError) {
+                firstError = res.message;
+                firstErrorCode = res.code || '';
+            }
         }
     }
-    return { deleted: deleted, failed: failed, firstError: firstError };
+    return { deleted: deleted, failed: failed, firstError: firstError, firstErrorCode: firstErrorCode };
 }
 
 module.exports = {
@@ -544,6 +553,7 @@ module.exports = {
     STOCK_QUOTA_BYTES: STOCK_QUOTA_BYTES,
     formatBytes: formatBytes,
     formatDuration: formatDuration,
+    formatDisplayDateTime: formatDisplayDateTime,
     parseFolderName: parseFolderName,
     parseVideoFilename: parseVideoFilename,
     parseMetadataSummary: parseMetadataSummary,

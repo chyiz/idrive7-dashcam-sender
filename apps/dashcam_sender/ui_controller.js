@@ -20,11 +20,46 @@ var path = require('path');
 var childProcess = require('child_process');
 var recordings = require('./recordings');
 var tsRemux = require('./ts_remux');
+var i18n = require('./i18n');
 
 var PAGE_SIZE = 10;
 var PEER_SLOTS = 5;
 var MIN_LOCALSEND_VERSION = '0.2.5';
 var MP4_TMP_HEADROOM_BYTES = 32 * 1024 * 1024; // Keep at least 32 MB free in /tmp RAM
+
+var STATIC_REFRESH_COMPONENTS = [
+    { name: 'MAIN_TITLE', row: 0, cell: 'Text' },
+    { name: 'BTN_PREV_PAGE', row: 0, cell: 'Text' },
+    { name: 'BTN_NEXT_PAGE', row: 0, cell: 'Text' },
+    { name: 'BTN_REFRESH', row: 0, cell: 'Text' },
+    { name: 'SELECT_CLIPS_TITLE', row: 0, cell: 'Text' },
+    { name: 'BTN_SEL_PREV_PAGE', row: 0, cell: 'Text' },
+    { name: 'BTN_SEL_NEXT_PAGE', row: 0, cell: 'Text' },
+    { name: 'CLIP_DETAIL_TITLE', row: 0, cell: 'Text' },
+    { name: 'PLAYBACK_SPEEDLOCK', row: 0, cell: 'Text' },
+    { name: 'TB_PREV', row: null, cell: 'ToolbarText' },
+    { name: 'TB_NEXT', row: null, cell: 'ToolbarText' },
+    { name: 'TB_SEND', row: null, cell: 'ToolbarText' },
+    { name: 'TB_DELETE', row: null, cell: 'ToolbarText' },
+    { name: 'SEND_SCREEN_TITLE', row: 0, cell: 'Text' },
+    { name: 'BTN_SND_CANCEL', row: 0, cell: 'Text' },
+    { name: 'SND_DEV_HDR', row: 0, cell: 'Text' },
+    { name: 'BTN_SND_REFRESH', row: 0, cell: 'Text' },
+    { name: 'SETTINGS_TITLE', row: 0, cell: 'Text' },
+    { name: 'SET_HDR', row: 0, cell: 'Text' },
+    { name: 'ABOUT_TITLE', row: 0, cell: 'Text' },
+    { name: 'BTN_DEL_CONFIRM', row: 0, cell: 'Text' },
+    { name: 'BTN_DEL_CANCEL', row: 0, cell: 'Text' },
+    { name: 'BTN_DELALL_CONFIRM', row: 0, cell: 'Text' },
+    { name: 'BTN_DELALL_CANCEL', row: 0, cell: 'Text' },
+    { name: 'BTN_DONE_KEEP', row: 0, cell: 'Text' },
+    { name: 'BTN_EXP_THIS', row: 0, cell: 'Text' },
+    { name: 'BTN_EXP_SELECT', row: 0, cell: 'Text' },
+    { name: 'BTN_EXP_CANCEL', row: 0, cell: 'Text' },
+    { name: 'BTN_DELBAT_CONFIRM', row: 0, cell: 'Text' },
+    { name: 'BTN_DELBAT_CANCEL', row: 0, cell: 'Text' },
+    { name: 'BTN_ST_POP_OK', row: 0, cell: 'Text' }
+];
 
 function getFreeBytesDefault(dir) {
     try {
@@ -79,46 +114,121 @@ var GID_ICON_PAUSE = 'gid://GID_RHMI_VIDEORECORDER_PLAYBACK_CB_PAUSE';
 var GID_ICON_BACK = 'gid://GID_RHMI_VIDEORECORDER_PLAYBACK_CB_BACK';
 var GID_ICON_NEXT = 'gid://GID_RHMI_VIDEORECORDER_PLAYBACK_CB_NEXT';
 
-function peerSubtitle(peer) {
+function localizeCameraLabel(label, lang) {
+    var l = i18n.normalizeActiveLang(lang);
+    if (label === 'All Cameras') return i18n.tr(l, 'cam.all', 'All Cameras');
+    if (label === 'Front & Rear') return i18n.tr(l, 'cam.frontRear', 'Front & Rear');
+    if (label === 'Front Camera') return i18n.tr(l, 'cam.front', 'Front Camera');
+    if (label === 'Rear Camera') return i18n.tr(l, 'cam.rear', 'Rear Camera');
+    if (label === 'Left Camera') return i18n.tr(l, 'cam.left', 'Left Camera');
+    if (label === 'Right Camera') return i18n.tr(l, 'cam.right', 'Right Camera');
+    return i18n.tr(l, 'cam.video', label || 'Video');
+}
+
+function localizeDeleteError(code, fallbackMsg, lang) {
+    var l = i18n.normalizeActiveLang(lang);
+    if (l === 'en') return fallbackMsg || 'Unable to delete recording.';
+    if (code === 'EINVAL') return i18n.tr(l, 'delete.err.einval', 'No recording selected.');
+    if (code === 'READONLY') return i18n.tr(l, 'delete.err.readonly', 'Kept archive recordings are read-only here.');
+    if (code === 'EISDIR') return i18n.tr(l, 'delete.err.eisdir', 'This recording could not be removed safely.');
+    if (code === 'EACCES') {
+        return i18n.tr(l, 'delete.err.eacces', 'Permission denied. Restart iDrive after installing, or delete in BMW Drive Recorder.');
+    }
+    if (code === 'EPERM') {
+        if (/Permission denied/i.test(String(fallbackMsg || ''))) {
+            return i18n.tr(l, 'delete.err.eacces', 'Permission denied. Restart iDrive after installing, or delete in BMW Drive Recorder.');
+        }
+        return i18n.tr(l, 'delete.err.epermOutside', 'This item cannot be deleted.');
+    }
+    if (/locate/i.test(String(fallbackMsg || ''))) {
+        return i18n.tr(l, 'delete.err.locate', 'Could not locate recording folder.');
+    }
+    return i18n.tr(l, 'delete.err.generic', 'Could not delete recording. Please try again.');
+}
+
+function localizePlaybackError(msg, lang) {
+    var l = i18n.normalizeActiveLang(lang);
+    var s = String(msg || '');
+    if (/unavailable on this display/i.test(s)) {
+        return i18n.tr(l, 'playback.errUnavailable', 'Video playback is unavailable on this display.');
+    }
+    if (/Could not start/i.test(s)) {
+        return i18n.tr(l, 'playback.errStart', 'Could not start video playback.');
+    }
+    if (!s || /could not be played/i.test(s)) {
+        return i18n.tr(l, 'playback.errFallback', 'Could not play this recording.');
+    }
+    return l === 'en' ? s : i18n.tr(l, 'playback.errFallback', 'Could not play this recording.');
+}
+
+function peerSubtitle(peer, lang) {
+    var l = i18n.normalizeActiveLang(lang);
     var parts = [];
     if (peer.deviceModel) parts.push(peer.deviceModel);
     else if (peer.deviceType) {
-        var t = String(peer.deviceType);
-        parts.push(t.charAt(0).toUpperCase() + t.slice(1));
+        var t = String(peer.deviceType).toLowerCase();
+        var fallbackType = t.charAt(0).toUpperCase() + t.slice(1);
+        if (t === 'mobile' || t === 'tablet' || t === 'desktop' || t === 'web') {
+            parts.push(i18n.tr(l, 'peer.type.' + t, fallbackType));
+        } else {
+            parts.push(fallbackType);
+        }
     }
-    if (peer.trusted) parts.push('Trusted');
-    return parts.length ? parts.join(' · ') : 'Nearby device';
+    if (peer.trusted) parts.push(i18n.tr(l, 'peer.trusted', 'Trusted'));
+    return parts.length ? parts.join(' · ') : i18n.tr(l, 'peer.nearby', 'Nearby device');
 }
 
-function friendlySendError(err) {
+function friendlySendError(err, lang) {
+    var l = i18n.normalizeActiveLang(lang);
     if (err && err.status === 409) {
-        return 'Another transfer is in progress. Wait for it to finish and try again.';
+        return i18n.tr(l, 'send.err.busy', 'Another transfer is in progress. Wait for it to finish and try again.');
     }
     var raw = err && err.message ? String(err.message) : String(err || '');
-    if (!raw) return 'Could not send video. Please try again.';
-    if (/Cancelled/i.test(raw)) return 'Transfer cancelled.';
-    if (/CarPlay|Wi-Fi|wifi/i.test(raw)) return 'Connect your phone to CarPlay or car Wi-Fi first.';
-    if (/Declined/i.test(raw)) return 'Transfer was declined on the receiving device.';
+    if (!raw) return i18n.tr(l, 'send.err.generic', 'Could not send video. Please try again.');
+    if (/Cancelled/i.test(raw)) return i18n.tr(l, 'send.err.cancelled', 'Transfer cancelled.');
+    if (/CarPlay|Wi-Fi|wifi/i.test(raw)) return i18n.tr(l, 'send.err.wifi', 'Connect your phone to CarPlay or car Wi-Fi first.');
+    if (/Declined/i.test(raw)) return i18n.tr(l, 'send.err.declined', 'Transfer was declined on the receiving device.');
     if (/currently in progress|another transfer/i.test(raw)) {
-        return 'Another transfer is in progress. Wait for it to finish and try again.';
+        return i18n.tr(l, 'send.err.busy', 'Another transfer is in progress. Wait for it to finish and try again.');
     }
-    if (/busy/i.test(raw)) return 'The receiving device is busy with another transfer.';
-    if (/PIN/i.test(raw)) return 'The receiving device requires a PIN.';
-    if (/no longer available/i.test(raw)) return 'Device is no longer nearby. Refresh and try again.';
-    if (/Not enough temporary space to convert/i.test(raw)) return raw;
-    if (/ENOSPC|EDQUOT|disk quota|no space/i.test(raw)) return 'Not enough temporary space on the car to prepare this video.';
-    if (/EACCES|permission denied/i.test(raw)) return 'Could not access this video file. Please try again.';
-    if (/Encrypted/i.test(raw)) return 'This video cannot be converted to MP4. Switch Video Format to Original (.ts).';
+    if (/busy/i.test(raw)) return i18n.tr(l, 'send.err.peerBusy', 'The receiving device is busy with another transfer.');
+    if (/PIN/i.test(raw)) return i18n.tr(l, 'send.err.pin', 'The receiving device requires a PIN.');
+    if (/no longer available/i.test(raw)) return i18n.tr(l, 'send.err.unavailable', 'Device is no longer nearby. Refresh and try again.');
+    if (/Not enough temporary space to convert/i.test(raw)) {
+        var m = /convert all (\d+) videos/i.exec(raw);
+        if (m) {
+            return i18n.tr(
+                l,
+                'send.err.spaceMulti',
+                'Not enough temporary space to convert all {0} videos to MP4 at once. Send fewer clips or switch Video Format to Original (.ts).',
+                m[1]
+            );
+        }
+        return i18n.tr(
+            l,
+            'send.err.spaceSingle',
+            'Not enough temporary space on the car to convert this video to MP4. Try switching Video Format to Original (.ts).'
+        );
+    }
+    if (/ENOSPC|EDQUOT|disk quota|no space/i.test(raw)) {
+        return i18n.tr(l, 'send.err.space', 'Not enough temporary space on the car to prepare this video.');
+    }
+    if (/EACCES|permission denied/i.test(raw)) {
+        return i18n.tr(l, 'send.err.access', 'Could not access this video file. Please try again.');
+    }
+    if (/Encrypted/i.test(raw)) {
+        return i18n.tr(l, 'send.err.encrypted', 'This video cannot be converted to MP4. Switch Video Format to Original (.ts).');
+    }
     if (/H\.264|Unsupported|No video|not a valid/i.test(raw)) {
-        return 'Could not convert this video to MP4. Try switching Video Format to Original (.ts).';
+        return i18n.tr(l, 'send.err.convert', 'Could not convert this video to MP4. Try switching Video Format to Original (.ts).');
     }
     if (/ENOENT|ECONNREFUSED|not running|timed out/i.test(raw)) {
-        return 'Install MGU LocalSend Service from MGU Store to send videos.';
+        return i18n.tr(l, 'send.err.install', 'Install MGU LocalSend Service from MGU Store to send videos.');
     }
     if (/ECONNRESET|EPIPE|network|socket|unreachable/i.test(raw)) {
-        return 'Connection to the device was interrupted. Please try again.';
+        return i18n.tr(l, 'send.err.network', 'Connection to the device was interrupted. Please try again.');
     }
-    return 'Could not send video. Please try again.';
+    return i18n.tr(l, 'send.err.generic', 'Could not send video. Please try again.');
 }
 
 function DashcamUIController(opts) {
@@ -178,7 +288,197 @@ function DashcamUIController(opts) {
     // Pending delete context ('detail' | 'playback' | 'done')
     this._deleteOrigin = 'detail';
     this._statusReturnScreen = '';
+
+    // Language state: live HMIContext > HMIContext2 > CLI --currentLanguage > 'en'
+    this._langSources = {
+        hmicontext: null,
+        hmicontext2: null,
+        cli: opts.cliLanguage || null
+    };
+    this._baseSidStrings = opts.baseSidStrings || null;
+    this._baseSidLoaded = !!opts.baseSidStrings;
+    this._lastBundleLang = null;
+    this._lastAppliedLang = null;
+    this._inited = false;
+    this._selectClipsRendered = false;
+    this._aboutRendered = false;
+    this._sendStatusSpec = null;
 }
+
+DashcamUIController.prototype.getLanguageSetting = function () {
+    if (!this.settings || typeof this.settings.get !== 'function') return 'auto';
+    return i18n.normalizeLanguageSetting(this.settings.get('language'));
+};
+
+DashcamUIController.prototype.getDetectedLanguage = function () {
+    return i18n.chooseDetectedLanguage(this._langSources);
+};
+
+DashcamUIController.prototype.getActiveLang = function () {
+    return i18n.resolveLanguage(this.getLanguageSetting(), this.getDetectedLanguage());
+};
+
+DashcamUIController.prototype._t = function (key, fallbackText) {
+    var args = Array.prototype.slice.call(arguments, 2);
+    return i18n.tr.apply(null, [this.getActiveLang(), key, fallbackText].concat(args));
+};
+
+DashcamUIController.prototype._rhmi = function (enText) {
+    return i18n.trRhmi(this.getActiveLang(), enText);
+};
+
+DashcamUIController.prototype._clipTitle = function (rec) {
+    if (!rec) return '';
+    if (rec.parsedTime !== undefined || rec.fallbackMs !== undefined) {
+        return recordings.formatDisplayDateTime(rec.parsedTime, rec.fallbackMs, this.getActiveLang());
+    }
+    return rec.displayTitle || '';
+};
+
+DashcamUIController.prototype._setSendStatus = function (key, fallbackText) {
+    var args = Array.prototype.slice.call(arguments, 2);
+    this._sendStatusSpec = { kind: 'key', key: key, fallback: fallbackText, args: args };
+    this.sendMessage = i18n.tr.apply(null, [this.getActiveLang(), key, fallbackText].concat(args));
+};
+
+DashcamUIController.prototype._setSendError = function (err) {
+    this._sendStatusSpec = { kind: 'err', err: err };
+    this.sendMessage = friendlySendError(err, this.getActiveLang());
+};
+
+DashcamUIController.prototype._resolveSendMessage = function () {
+    var spec = this._sendStatusSpec;
+    if (!spec) return this.sendMessage || this._t('common.ready', 'Ready');
+    if (spec.kind === 'key') {
+        this.sendMessage = i18n.tr.apply(null, [this.getActiveLang(), spec.key, spec.fallback].concat(spec.args || []));
+        return this.sendMessage;
+    }
+    if (spec.kind === 'err') {
+        this.sendMessage = friendlySendError(spec.err, this.getActiveLang());
+        return this.sendMessage;
+    }
+    return this.sendMessage || this._t('common.ready', 'Ready');
+};
+
+DashcamUIController.prototype._loadBaseSidStrings = function () {
+    if (this._baseSidLoaded) return this._baseSidStrings;
+    this._baseSidLoaded = true;
+    this._baseSidStrings = i18n.loadBaseSidStrings(__dirname);
+    return this._baseSidStrings;
+};
+
+DashcamUIController.prototype._findStringBundle = function () {
+    var probeIds = ['SETTINGS', 'MAIN', 'SET_HDR', 'LIST_SUMMARY', 'BTN_REFRESH', 'CLIP_DETAIL', 'SEND_SCREEN'];
+    for (var i = 0; i < probeIds.length; i++) {
+        var c = this.ui && typeof this.ui.comp === 'function' ? this.ui.comp(probeIds[i]) : null;
+        if (c && typeof c.getStringBundle === 'function') {
+            try {
+                var b = c.getStringBundle();
+                if (b && typeof b.setStrings === 'function') return b;
+            } catch (e) {}
+        }
+    }
+    return null;
+};
+
+DashcamUIController.prototype._refreshStaticComponents = function () {
+    if (!this.ui || typeof this.ui.comp !== 'function') return;
+    for (var i = 0; i < STATIC_REFRESH_COMPONENTS.length; i++) {
+        var spec = STATIC_REFRESH_COMPONENTS[i];
+        var c = this.ui.comp(spec.name);
+        if (!c || typeof c.setValue !== 'function') continue;
+        var desc = c._uiDescription;
+        if (!desc) continue;
+        var entry = spec.row === null
+            ? (desc.cells && desc.cells[spec.cell])
+            : (desc.rows && desc.rows[spec.row] && desc.rows[spec.row][spec.cell]);
+        if (!entry || entry.type !== 'StringId' || typeof entry.value !== 'string' || !entry.value) continue;
+        try {
+            if (spec.row === null) {
+                Promise.resolve(c.setValue(spec.cell, entry.value, 'StringId')).catch(function () {});
+            } else {
+                Promise.resolve(c.setValue(spec.row, spec.cell, entry.value, 'StringId')).catch(function () {});
+            }
+        } catch (e) {}
+    }
+};
+
+DashcamUIController.prototype._applyRhmiBundle = function (targetLang) {
+    var self = this;
+    if (this._lastBundleLang === targetLang) return Promise.resolve(false);
+    this._lastBundleLang = targetLang;
+    var baseSids = this._loadBaseSidStrings();
+    var bundle = this._findStringBundle();
+    if (!baseSids || !bundle) return Promise.resolve(false);
+
+    var patch = {};
+    var keys = Object.keys(baseSids);
+    for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        if (k.indexOf('SID_CN_DYNAMIC_') === 0) continue;
+        var val = baseSids[k];
+        if (!val) continue;
+        patch[k] = targetLang !== 'en' ? i18n.trRhmi(targetLang, val) : val;
+    }
+    try {
+        return Promise.resolve(bundle.setStrings(patch)).then(function () {
+            self._refreshStaticComponents();
+            return true;
+        }, function () {
+            return false;
+        });
+    } catch (e) {
+        return Promise.resolve(false);
+    }
+};
+
+DashcamUIController.prototype.applyLanguage = function (force) {
+    var self = this;
+    var targetLang = this.getActiveLang();
+    var changed = this._lastAppliedLang !== targetLang;
+    if (!changed && !force) return Promise.resolve();
+    this._lastAppliedLang = targetLang;
+
+    return this._applyRhmiBundle(targetLang).then(function () {
+        if (self.scan) self.renderMain();
+        self.renderSettings();
+        if (self.getSelectedClip()) self.renderClipDetail();
+        if (self._selectClipsRendered && self.scan) self.renderSelectClips();
+        if (self.sendOpen) self.renderSendScreen();
+        if (self.playbackActive) {
+            var pbRec = self.getSelectedClip();
+            if (pbRec) self.ui.text('PLAYBACK_TITLE', self._clipTitle(pbRec));
+            self.renderPlaybackControls();
+        }
+        if (self._aboutRendered) self.renderAbout();
+    });
+};
+
+DashcamUIController.prototype.setDetectedLanguage = function (sourceSlot, rawVal) {
+    var slot = sourceSlot === 'hmicontext2' ? 'hmicontext2' : (sourceSlot === 'cli' ? 'cli' : 'hmicontext');
+    var parsed = i18n.parseHmiLanguage(rawVal);
+    if (!parsed) return;
+    var srcLabel = slot === 'hmicontext2' ? 'HMIContext2' : (slot === 'cli' ? 'CLI' : 'HMIContext');
+    var prevLang = this.getActiveLang();
+    this._langSources[slot] = Object.assign({ source: srcLabel }, parsed);
+    var nextLang = this.getActiveLang();
+    this._debug('Language signal (' + srcLabel + '): ' + parsed.enumName + ' -> active=' + nextLang);
+    if (this._inited && nextLang !== prevLang) {
+        this.applyLanguage(false);
+    }
+};
+
+DashcamUIController.prototype.onCycleLanguage = function () {
+    var modes = i18n.LANGUAGE_MODES;
+    var cur = this.getLanguageSetting();
+    var idx = modes.indexOf(cur);
+    var next = modes[(idx + 1) % modes.length];
+    if (this.settings && typeof this.settings.set === 'function') {
+        this.settings.set('language', next, 'user');
+    }
+    this.log.info('Language setting changed: ' + cur + ' -> ' + next + ' (active=' + this.getActiveLang() + ')');
+    return this.applyLanguage(true);
+};
 
 DashcamUIController.prototype.getRemuxEnabled = function () {
     if (!this.settings || typeof this.settings.get !== 'function') return false;
@@ -337,6 +637,7 @@ DashcamUIController.prototype.init = function () {
     }
 
     // Settings & About actions
+    ui.onClick('SET_LANGUAGE', function () { return self.onCycleLanguage(); });
     ui.onClick('SET_REMUX', function () { return self.onToggleRemux(); });
     ui.onClick('SET_SOURCE', function () { return self.onToggleSource(); });
     ui.onClick('SET_DELETE_ALL', function () { return self.promptDeleteAll(); });
@@ -395,13 +696,21 @@ DashcamUIController.prototype.init = function () {
         this.player.on('error', function (msg) {
             if (self.playbackActive) {
                 self.stopPlayback();
-                self.showStatusPopup('Playback Unavailable', msg || 'Could not play this recording.');
+                self.showStatusPopup(
+                    self._t('playback.errTitle', 'Playback Unavailable'),
+                    localizePlaybackError(msg, self.getActiveLang())
+                );
             }
         });
     }
 
+    this._inited = true;
+    this._lastAppliedLang = this.getActiveLang();
+    this._applyRhmiBundle(this._lastAppliedLang);
     this._sweepStaleStagingFiles();
-    this.log.info('dashcam_sender started v' + this.version + ' tmpDir=' + this.tmpDir + ' remuxMp4=' + this.getRemuxEnabled() + ' debugLog=' + this.getDebugLogEnabled());
+    this.log.info('dashcam_sender started v' + this.version + ' lang=' + this._lastAppliedLang +
+        ' (' + this.getLanguageSetting() + ') tmpDir=' + this.tmpDir + ' remuxMp4=' + this.getRemuxEnabled() +
+        ' debugLog=' + this.getDebugLogEnabled());
     this.refreshRecordings();
     if (this.scan) {
         this.log.info('Initial clip scan: stock=' + this.scan.stockCount + ' bytes=' + this.scan.stockBytes +
@@ -568,10 +877,10 @@ DashcamUIController.prototype.refreshRecordings = function () {
 
 DashcamUIController.prototype.formatCounterSummary = function () {
     var sc = this.scan;
-    if (!sc) return 'Drive Recorder';
-    var base = sc.stockCount + ' / ' + sc.stockMax + ' recordings · ' + recordings.formatBytes(sc.stockBytes);
+    if (!sc) return this._t('common.driveRecorder', 'Drive Recorder');
+    var base = this._t('main.counter', '{0} / {1} recordings · {2}', sc.stockCount, sc.stockMax, recordings.formatBytes(sc.stockBytes));
     if (sc.keptAvailable && this.getIncludeKept()) {
-        base += ' (+' + sc.keptCount + ' archive)';
+        base += this._t('main.counterArchive', ' (+{0} archive)', sc.keptCount);
     }
     return base;
 };
@@ -585,8 +894,8 @@ DashcamUIController.prototype.renderMain = function () {
 
     if (items.length === 0) {
         ui.text('LIST_EMPTY', sc.stockExists
-            ? 'No Drive Recorder videos saved yet.'
-            : 'Drive Recorder storage not found on this car.');
+            ? this._t('main.emptySaved', 'No Drive Recorder videos saved yet.')
+            : this._t('main.emptyNoStorage', 'Drive Recorder storage not found on this car.'));
         ui.visible('LIST_EMPTY', true);
         this._setPreviewThumb('REC_PREVIEW', '');
     } else {
@@ -600,14 +909,18 @@ DashcamUIController.prototype.renderMain = function () {
         if (idx < items.length) {
             var rec = items[idx];
             var subParts = [
-                rec.kind === 'Crash' ? 'Crash' : 'Event',
-                rec.durationSec ? rec.durationSec + 's' : 'Video',
+                rec.kind === 'Crash'
+                    ? this._t('kind.crash', 'Crash')
+                    : this._t('kind.event', 'Event'),
+                rec.durationSec
+                    ? this._t('common.secondsShort', '{0}s', rec.durationSec)
+                    : this._t('common.video', 'Video'),
                 recordings.formatBytes(rec.totalBytes)
             ];
-            if (rec.source === 'kept') subParts.push('Archive');
-            if (this.sentIds[rec.id]) subParts.push('Sent');
+            if (rec.source === 'kept') subParts.push(this._t('common.archive', 'Archive'));
+            if (this.sentIds[rec.id]) subParts.push(this._t('common.sent', 'Sent'));
             ui.cells(slot, 0, {
-                Text1stRow: rec.displayTitle,
+                Text1stRow: this._clipTitle(rec),
                 Text2ndRow: subParts.join(' · ')
             });
             ui.visible(slot, true);
@@ -624,8 +937,10 @@ DashcamUIController.prototype.renderMain = function () {
         var allBytes = 0;
         for (var b = 0; b < items.length; b++) allBytes += items[b].totalBytes;
         ui.cells('BTN_SEND_ALL', 0, {
-            Text1stRow: 'Send All Recordings',
-            Text2ndRow: items.length + (items.length === 1 ? ' clip · ' : ' clips · ') + recordings.formatBytes(allBytes)
+            Text1stRow: this._rhmi('Send All Recordings'),
+            Text2ndRow: items.length === 1
+                ? this._t('main.sendAllSubSingle', '{0} clip · {1}', items.length, recordings.formatBytes(allBytes))
+                : this._t('main.sendAllSubMulti', '{0} clips · {1}', items.length, recordings.formatBytes(allBytes))
         });
         ui.visible('BTN_SEND_ALL', true);
     } else {
@@ -634,8 +949,8 @@ DashcamUIController.prototype.renderMain = function () {
 
     if (items.length >= 2) {
         ui.cells('BTN_SELECT_MULTI', 0, {
-            Text1stRow: 'Select Recordings',
-            Text2ndRow: 'Pick multiple clips to send or delete'
+            Text1stRow: this._rhmi('Select Recordings'),
+            Text2ndRow: this._t('main.selectMultiSub', 'Pick multiple clips to send or delete')
         });
         ui.visible('BTN_SELECT_MULTI', true);
     } else {
@@ -648,8 +963,10 @@ DashcamUIController.prototype.renderMain = function () {
     }
 
     ui.cells('BTN_SETTINGS', 0, {
-        Text1stRow: 'Settings',
-        Text2ndRow: this.getRemuxEnabled() ? 'Convert to MP4: On' : 'Convert to MP4: Off'
+        Text1stRow: this._rhmi('Settings'),
+        Text2ndRow: this.getRemuxEnabled()
+            ? this._t('main.settingsSubOn', 'Convert to MP4: On')
+            : this._t('main.settingsSubOff', 'Convert to MP4: Off')
     });
 };
 
@@ -675,6 +992,7 @@ DashcamUIController.prototype.openSelectClips = function (preselectId) {
 };
 
 DashcamUIController.prototype.renderSelectClips = function () {
+    this._selectClipsRendered = true;
     var ui = this.ui;
     var items = (this.scan && this.scan.items) || [];
     var selClips = this.getMultiSelectedClips();
@@ -685,7 +1003,7 @@ DashcamUIController.prototype.renderSelectClips = function () {
         if (selClips[s].canDelete) deletableCount++;
     }
 
-    ui.text('SEL_SUMMARY', selClips.length + ' of ' + items.length + ' selected' +
+    ui.text('SEL_SUMMARY', this._t('select.summary', '{0} of {1} selected', selClips.length, items.length) +
         (selClips.length > 0 ? ' · ' + recordings.formatBytes(selBytes) : ''));
 
     var totalPages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
@@ -697,8 +1015,8 @@ DashcamUIController.prototype.renderSelectClips = function () {
         var slot = 'SEL_' + i;
         if (idx < items.length) {
             var rec = items[idx];
-            var label = rec.displayTitle + ' · ' + recordings.formatBytes(rec.totalBytes);
-            if (this.sentIds[rec.id]) label += ' · Sent';
+            var label = this._clipTitle(rec) + ' · ' + recordings.formatBytes(rec.totalBytes);
+            if (this.sentIds[rec.id]) label += ' · ' + this._t('common.sent', 'Sent');
             ui.text(slot, label);
             if (typeof ui.checked === 'function') {
                 ui.checked(slot, !!this.selectedIds[rec.id]);
@@ -713,21 +1031,27 @@ DashcamUIController.prototype.renderSelectClips = function () {
     ui.visible('BTN_SEL_NEXT_PAGE', this.selectPage + 1 < totalPages);
 
     var allSelected = items.length > 0 && selClips.length === items.length;
-    ui.text('BTN_SEL_TOGGLE_ALL', allSelected ? 'Clear Selection' : 'Select All');
+    ui.text('BTN_SEL_TOGGLE_ALL', allSelected
+        ? this._t('select.clearAll', 'Clear Selection')
+        : this._t('select.selectAll', 'Select All'));
 
     ui.cells('BTN_SEL_SEND', 0, {
-        Text1stRow: 'Send Selected',
+        Text1stRow: this._rhmi('Send Selected'),
         Text2ndRow: selClips.length > 0
-            ? 'Send ' + selClips.length + (selClips.length === 1 ? ' recording (' : ' recordings (') + recordings.formatBytes(selBytes) + ')'
-            : 'Select one or more recordings above'
+            ? (selClips.length === 1
+                ? this._t('select.sendSubSingle', 'Send {0} recording ({1})', selClips.length, recordings.formatBytes(selBytes))
+                : this._t('select.sendSubMulti', 'Send {0} recordings ({1})', selClips.length, recordings.formatBytes(selBytes)))
+            : this._t('select.sendSubEmpty', 'Select one or more recordings above')
     });
     ui.enabled('BTN_SEL_SEND', selClips.length > 0);
 
     ui.cells('BTN_SEL_DELETE', 0, {
-        Text1stRow: 'Delete Selected',
+        Text1stRow: this._rhmi('Delete Selected'),
         Text2ndRow: deletableCount > 0
-            ? 'Remove ' + deletableCount + (deletableCount === 1 ? ' recording' : ' recordings') + ' from the car'
-            : 'Select recordings to delete'
+            ? (deletableCount === 1
+                ? this._t('select.deleteSubSingle', 'Remove {0} recording from the car', deletableCount)
+                : this._t('select.deleteSubMulti', 'Remove {0} recordings from the car', deletableCount))
+            : this._t('select.deleteSubEmpty', 'Select recordings to delete')
     });
     ui.enabled('BTN_SEL_DELETE', deletableCount > 0);
 
@@ -790,10 +1114,12 @@ DashcamUIController.prototype.promptDeleteSelected = function () {
         }
     }
     if (deletable.length === 0) return Promise.resolve();
-    this.ui.text('DELBAT_POP_TITLE', deletable.length === 1 ? 'Delete Recording?' : 'Delete Selected Recordings?');
-    this.ui.text('DELBAT_POP_BODY',
-        'Delete ' + deletable.length + ' selected ' + (deletable.length === 1 ? 'recording' : 'recordings') +
-        ' (' + recordings.formatBytes(totalBytes) + ')?');
+    this.ui.text('DELBAT_POP_TITLE', deletable.length === 1
+        ? this._rhmi('Delete Recording?')
+        : this._rhmi('Delete Selected Recordings?'));
+    this.ui.text('DELBAT_POP_BODY', deletable.length === 1
+        ? this._t('select.delPopBodySingle', 'Delete {0} selected recording ({1})?', deletable.length, recordings.formatBytes(totalBytes))
+        : this._t('select.delPopBodyMulti', 'Delete {0} selected recordings ({1})?', deletable.length, recordings.formatBytes(totalBytes)));
     return this.ui.open('DELETE_BATCH_POPUP');
 };
 
@@ -807,8 +1133,14 @@ DashcamUIController.prototype.confirmDeleteSelected = function () {
         self.renderSelectClips();
         if (res.failed > 0) {
             return self.showStatusPopup(
-                'Delete Incomplete',
-                'Deleted ' + res.deleted + ', failed ' + res.failed + '.\n' + res.firstError
+                self._t('delete.incompleteTitle', 'Delete Incomplete'),
+                self._t(
+                    'delete.incompleteBody',
+                    'Deleted {0}, failed {1}.\n{2}',
+                    res.deleted,
+                    res.failed,
+                    localizeDeleteError(res.firstErrorCode, res.firstError, self.getActiveLang())
+                )
             );
         }
         if (!self.scan || self.scan.items.length < 2) {
@@ -841,40 +1173,45 @@ DashcamUIController.prototype.renderClipDetail = function () {
     var rec = this.getSelectedClip();
     if (!rec) return;
     var vid = this.getSelectedVideo(rec);
+    var lang = this.getActiveLang();
 
-    ui.text('DET_HEADER', rec.displayTitle);
+    ui.text('DET_HEADER', this._clipTitle(rec));
 
     var lines = [];
-    var line1 = rec.kindLabel + (vid && vid.durationSec ? ' · ' + vid.durationSec + 's' : '');
+    var kindFull = rec.kind === 'Crash'
+        ? this._t('kind.crashFull', 'Automatic Crash')
+        : this._t('kind.eventFull', 'Manual Event');
+    var line1 = kindFull + (vid && vid.durationSec ? ' · ' + this._t('common.secondsShort', '{0}s', vid.durationSec) : '');
     if (vid) line1 += ' · ' + recordings.formatBytes(vid.sizeBytes);
     lines.push(line1);
 
-    var line2 = vid ? vid.cameraLabel : 'Video';
+    var camText = vid ? localizeCameraLabel(vid.cameraLabel, lang) : this._t('common.video', 'Video');
+    var line2 = camText;
     if (rec.maxKmh !== null && rec.maxKmh !== undefined) {
-        line2 += ' · Peak ' + rec.maxKmh + ' km/h';
+        line2 += ' · ' + this._t('detail.peakSpeed', 'Peak {0} km/h', rec.maxKmh);
     }
     if (this.sentIds[rec.id]) {
-        line2 += ' · Sent';
+        line2 += ' · ' + this._t('common.sent', 'Sent');
     }
     lines.push(line2);
     ui.text('DET_META', lines.join('\n'));
 
     ui.cells('BTN_DET_PLAY', 0, {
-        Text1stRow: 'Play Video',
-        Text2ndRow: 'Watch full screen on iDrive'
+        Text1stRow: this._rhmi('Play Video'),
+        Text2ndRow: this._t('detail.playSub', 'Watch full screen on iDrive')
     });
 
     ui.cells('BTN_DET_SEND', 0, {
-        Text1stRow: 'Send to Phone',
+        Text1stRow: this._rhmi('Send to Phone'),
         Text2ndRow: this.getRemuxEnabled()
-            ? 'MP4 · Slower on iDrive, plays in iPhone Photos'
-            : 'Original (.ts) · Fast transfer'
+            ? this._t('detail.sendSubMp4', 'MP4 · Slower on iDrive, plays in iPhone Photos')
+            : this._t('detail.sendSubTs', 'Original (.ts) · Fast transfer')
     });
 
     if (rec.videos.length > 1 && vid) {
         ui.cells('BTN_DET_CAM', 0, {
-            Text1stRow: 'Camera View',
-            Text2ndRow: vid.cameraLabel + ' (' + (this.selectedVideoIdx + 1) + ' of ' + rec.videos.length + ')'
+            Text1stRow: this._rhmi('Camera View'),
+            Text2ndRow: this._t('detail.camSub', '{0} ({1} of {2})', camText, this.selectedVideoIdx + 1, rec.videos.length)
         });
         ui.visible('BTN_DET_CAM', true);
     } else {
@@ -882,8 +1219,10 @@ DashcamUIController.prototype.renderClipDetail = function () {
     }
 
     ui.cells('BTN_DET_DELETE', 0, {
-        Text1stRow: 'Delete Recording',
-        Text2ndRow: rec.canDelete ? 'Remove this clip from the car' : 'Archive clip (read-only)'
+        Text1stRow: this._rhmi('Delete Recording'),
+        Text2ndRow: rec.canDelete
+            ? this._t('detail.deleteSub', 'Remove this clip from the car')
+            : this._t('detail.deleteSubReadOnly', 'Archive clip (read-only)')
     });
     ui.enabled('BTN_DET_DELETE', !!rec.canDelete);
 
@@ -907,7 +1246,7 @@ DashcamUIController.prototype.openPlayback = function () {
 
     this.playbackActive = true;
     this.playbackDragging = false;
-    this.ui.text('PLAYBACK_TITLE', rec.displayTitle);
+    this.ui.text('PLAYBACK_TITLE', this._clipTitle(rec));
     this.renderPlaybackControls();
     this.renderPlaybackProgress(0, vid.durationSec || rec.durationSec || 0, 0);
 
@@ -937,8 +1276,10 @@ DashcamUIController.prototype.renderPlaybackControls = function () {
     if (ppComp && typeof ppComp.setValue === 'function') {
         // toolBarButton has cells (no rows): 3-arg setValue(cellName, value, valueType)
         Promise.resolve(ppComp.setValue('ToolbarIcon', playing ? GID_ICON_PAUSE : GID_ICON_PLAY, 'ResourceId')).catch(function () {});
-        Promise.resolve(ppComp.setValue('ToolbarText', playing ? 'Pause' : 'Play', 'Text')).catch(function () {});
     }
+    // Use ui.cells(..., null, ...) so HmiText writes UTF-8 non-ASCII via StringBundle + 3-arg StringId
+    var ppLabel = playing ? this._t('playback.pause', 'Pause') : this._t('playback.play', 'Play');
+    ui.cells('TB_PLAY_PAUSE', null, { ToolbarText: ppLabel });
 
     var total = this.scan ? this.scan.items.length : 0;
     ui.enabled('TB_PREV', this.selectedIndex > 0);
@@ -975,7 +1316,7 @@ DashcamUIController.prototype.onPlaybackStep = function (delta) {
     var vid = this.getSelectedVideo(rec);
     if (!rec || !vid) return Promise.resolve();
 
-    this.ui.text('PLAYBACK_TITLE', rec.displayTitle);
+    this.ui.text('PLAYBACK_TITLE', this._clipTitle(rec));
     this.renderClipDetail();
     this.renderPlaybackControls();
     this.renderPlaybackProgress(0, vid.durationSec || rec.durationSec || 0, 0);
@@ -1065,9 +1406,9 @@ DashcamUIController.prototype.promptSendFromClip = function () {
     if (total <= 1) {
         return this.openSendForCurrent();
     }
-    this.ui.text('EXP_POP_TITLE', 'Send Recordings');
-    this.ui.text('EXP_POP_BODY', rec.displayTitle);
-    this.ui.text('BTN_EXP_ALL', 'Send All (' + total + ')');
+    this.ui.text('EXP_POP_TITLE', this._rhmi('Send Recordings'));
+    this.ui.text('EXP_POP_BODY', this._clipTitle(rec));
+    this.ui.text('BTN_EXP_ALL', this._t('export.sendAllBtn', 'Send All ({0})', total));
     return this.ui.open('EXPORT_SCOPE_POPUP');
 };
 
@@ -1128,7 +1469,7 @@ DashcamUIController.prototype.openSendWithTargets = function (mode, clips, singl
     this.sendPhase = 'idle';
     this.sendPercent = 0;
     this.sendPeerAlias = '';
-    this.sendMessage = 'Checking wireless sharing...';
+    this._setSendStatus('send.checking', 'Checking wireless sharing...');
     this.sendCancelRequested = false;
     this._sendInFlight = false;
 
@@ -1142,7 +1483,10 @@ DashcamUIController.prototype.openSendForLog = function (filePath, title, sizeBy
     var self = this;
     if (this._sendInFlight && this.lsClient) {
         try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch (e) {}
-        return this.showStatusPopup('Transfer In Progress', 'Wait for the current transfer to finish before sending the diagnostic log.');
+        return this.showStatusPopup(
+            this._t('send.busyTitle', 'Transfer In Progress'),
+            this._t('send.busyLogBody', 'Wait for the current transfer to finish before sending the diagnostic log.')
+        );
     }
     this._cleanupStagingFiles();
     this._activeStagingPaths = [filePath];
@@ -1154,7 +1498,7 @@ DashcamUIController.prototype.openSendForLog = function (filePath, title, sizeBy
     this.sendPhase = 'idle';
     this.sendPercent = 0;
     this.sendPeerAlias = '';
-    this.sendMessage = 'Checking wireless sharing...';
+    this._setSendStatus('send.checking', 'Checking wireless sharing...');
     this.sendCancelRequested = false;
     this._sendInFlight = false;
 
@@ -1168,7 +1512,7 @@ DashcamUIController.prototype._connectLocalSend = function () {
     var self = this;
     if (!this.localsend) {
         this.lsAvailable = false;
-        this.sendMessage = 'Install MGU LocalSend Service from MGU Store to send videos.';
+        this._setSendStatus('send.err.install', 'Install MGU LocalSend Service from MGU Store to send videos.');
         this.renderSendScreen();
         return Promise.resolve();
     }
@@ -1182,7 +1526,7 @@ DashcamUIController.prototype._connectLocalSend = function () {
         });
     } else {
         this.lsAvailable = false;
-        this.sendMessage = 'Install MGU LocalSend Service from MGU Store to send videos.';
+        this._setSendStatus('send.err.install', 'Install MGU LocalSend Service from MGU Store to send videos.');
         this.renderSendScreen();
         return Promise.resolve();
     }
@@ -1191,7 +1535,7 @@ DashcamUIController.prototype._connectLocalSend = function () {
         if (!self.sendOpen) return;
         if (!info || !info.available) {
             self.lsAvailable = false;
-            self.sendMessage = 'Install MGU LocalSend Service from MGU Store to send videos.';
+            self._setSendStatus('send.err.install', 'Install MGU LocalSend Service from MGU Store to send videos.');
             self.renderSendScreen();
             return;
         }
@@ -1199,7 +1543,7 @@ DashcamUIController.prototype._connectLocalSend = function () {
             self.lsAvailable = false;
             self.lsVersion = info.version || '';
             self.log.warn('LocalSend service v' + (info.version || 'unknown') + ' is older than required v' + MIN_LOCALSEND_VERSION);
-            self.sendMessage = 'Update MGU LocalSend Service in MGU Store to send videos.';
+            self._setSendStatus('send.err.update', 'Update MGU LocalSend Service in MGU Store to send videos.');
             self.renderSendScreen();
             return;
         }
@@ -1210,7 +1554,7 @@ DashcamUIController.prototype._connectLocalSend = function () {
     }).catch(function () {
         if (!self.sendOpen) return;
         self.lsAvailable = false;
-        self.sendMessage = 'Install MGU LocalSend Service from MGU Store to send videos.';
+        self._setSendStatus('send.err.install', 'Install MGU LocalSend Service from MGU Store to send videos.');
         self.renderSendScreen();
     });
 };
@@ -1228,27 +1572,27 @@ DashcamUIController.prototype._startLocalSendClient = function () {
 
     client.on('connected', function () {
         if (self.lsClient !== client || !self.sendOpen) return;
-        self.sendMessage = 'Searching for nearby devices...';
+        self._setSendStatus('send.searching', 'Searching for nearby devices...');
         self.renderSendScreen();
         var leaseSec = self.sendTargetFiles.length > 1 ? 600 : 180;
         client.startDiscovery(leaseSec).then(function (resp) {
             if (self.lsClient !== client || !self.sendOpen) return;
             if (resp && resp.state) self.lsState = resp.state;
             if (self.lsState && self.lsState.busy) {
-                self.sendMessage = 'Another transfer is in progress. Wait for it to finish and try again.';
+                self._setSendStatus('send.err.busy', 'Another transfer is in progress. Wait for it to finish and try again.');
             } else if (self.sendMode === 'log') {
-                self.sendMessage = 'Select a device below to send the diagnostic log.';
+                self._setSendStatus('send.selectLog', 'Select a device below to send the diagnostic log.');
+            } else if (self.sendTargetFiles.length > 1) {
+                self._setSendStatus('send.selectMulti', 'Select a device below to send {0} videos.', self.sendTargetFiles.length);
             } else {
-                self.sendMessage = self.sendTargetFiles.length > 1
-                    ? 'Select a device below to send ' + self.sendTargetFiles.length + ' videos.'
-                    : 'Select a device below to send this video.';
+                self._setSendStatus('send.selectSingle', 'Select a device below to send this video.');
             }
             self.renderSendScreen();
         }).catch(function (err) {
             if (self.lsClient !== client || !self.sendOpen) return;
             self.log.warn('LocalSend startDiscovery failed: ' + (err && err.message || err));
             self.sendPhase = 'error';
-            self.sendMessage = friendlySendError(err);
+            self._setSendError(err);
             self.renderSendScreen();
         });
     });
@@ -1264,20 +1608,22 @@ DashcamUIController.prototype._startLocalSendClient = function () {
                 self.sendPhase = 'sending';
                 self.sendPercent = Number(outTr.percent) || 0;
                 self.sendPeerAlias = outTr.peerAlias || self.sendPeerAlias;
-                var alias = self.sendPeerAlias || 'device';
+                var alias = self.sendPeerAlias || self._t('common.device', 'device');
                 if (self.sendCancelRequested || outTr.state === 'cancelled') {
-                    self.sendMessage = 'Cancelling...';
+                    self._setSendStatus('send.cancelling', 'Cancelling...');
                 } else {
                     var fTotal = Number(outTr.filesTotal) || self.sendTargetFiles.length || 1;
                     var fDone = Number(outTr.filesDone) || 0;
                     if (outTr.state === 'waiting') {
-                        self.sendMessage = fTotal > 1
-                            ? 'Waiting for ' + alias + ' to accept ' + fTotal + ' videos...'
-                            : 'Waiting for ' + alias + ' to accept...';
+                        if (fTotal > 1) {
+                            self._setSendStatus('send.waitingMulti', 'Waiting for {0} to accept {1} videos...', alias, fTotal);
+                        } else {
+                            self._setSendStatus('send.waitingSingle', 'Waiting for {0} to accept...', alias);
+                        }
+                    } else if (fTotal > 1) {
+                        self._setSendStatus('send.sendingMulti', 'Sending {0} of {1} to {2}... {3}%', Math.min(fDone + 1, fTotal), fTotal, alias, self.sendPercent);
                     } else {
-                        self.sendMessage = fTotal > 1
-                            ? 'Sending ' + Math.min(fDone + 1, fTotal) + ' of ' + fTotal + ' to ' + alias + '... ' + self.sendPercent + '%'
-                            : 'Sending to ' + alias + '... ' + self.sendPercent + '%';
+                        self._setSendStatus('send.sendingSingle', 'Sending to {0}... {1}%', alias, self.sendPercent);
                     }
                 }
             } else if (self.sendCancelRequested && self.sendPhase === 'sending') {
@@ -1300,14 +1646,17 @@ DashcamUIController.prototype._startLocalSendClient = function () {
         self.sendPercent = 0;
 
         if (tr.state === 'done') {
-            var peerName = tr.peerAlias || self.sendPeerAlias || 'device';
+            var peerName = tr.peerAlias || self.sendPeerAlias || self._t('common.device', 'device');
             if (self.sendMode === 'log') {
                 self._logSendSpec = null;
                 self.log.info('Diagnostic log sent to ' + peerName);
-                self.sendMessage = 'Diagnostic log sent to ' + peerName + '.';
+                self._setSendStatus('send.logSentStatus', 'Diagnostic log sent to {0}.', peerName);
                 if (self.sendOpen) {
                     self.renderSendScreen();
-                    self.showStatusPopup('Diagnostic Log Sent', 'Sent to ' + peerName + '.');
+                    self.showStatusPopup(
+                        self._t('send.logSentTitle', 'Diagnostic Log Sent'),
+                        self._t('send.sentSingle', 'Sent to {0}.', peerName)
+                    );
                 } else {
                     self.closeSendSession(true);
                 }
@@ -1324,9 +1673,11 @@ DashcamUIController.prototype._startLocalSendClient = function () {
             self._lastSentClips = sentClips;
             self._lastSentPeerAlias = peerName;
             self.log.info('Send completed: mode=' + self.sendMode + ' clips=' + sentClips.length + ' bytes=' + (tr.bytesTotal || 0) + ' peer=' + peerName);
-            self.sendMessage = sentClips.length > 1
-                ? 'Sent ' + sentClips.length + ' recordings to ' + self._lastSentPeerAlias + '.'
-                : 'Sent to ' + self._lastSentPeerAlias + '.';
+            if (sentClips.length > 1) {
+                self._setSendStatus('send.sentMulti', 'Sent {0} recordings to {1}.', sentClips.length, self._lastSentPeerAlias);
+            } else {
+                self._setSendStatus('send.sentSingle', 'Sent to {0}.', self._lastSentPeerAlias);
+            }
             self.renderMain();
             self.renderClipDetail();
             self.renderSelectClips();
@@ -1338,13 +1689,13 @@ DashcamUIController.prototype._startLocalSendClient = function () {
             }
         } else if (tr.state === 'cancelled' || self.sendCancelRequested) {
             self.log.info('Send cancelled: mode=' + self.sendMode);
-            self.sendMessage = 'Transfer cancelled.';
+            self._setSendStatus('send.cancelled', 'Transfer cancelled.');
             if (self.sendOpen) self.renderSendScreen();
             else self.closeSendSession(true);
         } else {
             self.log.warn('LocalSend transfer failed: mode=' + self.sendMode + ' err=' + (tr.error || 'unknown'));
             self.sendPhase = 'error';
-            self.sendMessage = friendlySendError(tr.error || 'Transfer failed.');
+            self._setSendError(tr.error || 'Transfer failed.');
             if (self.sendOpen) self.renderSendScreen();
             else self.closeSendSession(true);
         }
@@ -1361,9 +1712,11 @@ DashcamUIController.prototype._startLocalSendClient = function () {
             self._cleanupStagingFiles();
             self.sendPhase = self.sendCancelRequested ? 'idle' : 'error';
             self.sendPercent = 0;
-            self.sendMessage = self.sendCancelRequested
-                ? 'Transfer cancelled.'
-                : 'Connection to wireless sharing was interrupted. Please try again.';
+            if (self.sendCancelRequested) {
+                self._setSendStatus('send.cancelled', 'Transfer cancelled.');
+            } else {
+                self._setSendStatus('send.err.disconnected', 'Connection to wireless sharing was interrupted. Please try again.');
+            }
             self.renderSendScreen();
         }
     });
@@ -1378,7 +1731,7 @@ DashcamUIController.prototype._startLocalSendClient = function () {
         self._sendInFlight = false;
         self._cleanupStagingFiles();
         self.sendPhase = 'error';
-        self.sendMessage = friendlySendError(err);
+        self._setSendError(err);
         self.renderSendScreen();
     });
 
@@ -1439,37 +1792,40 @@ DashcamUIController.prototype.renderSendScreen = function () {
     var files = this.sendTargetFiles;
     var isLog = this.sendMode === 'log';
     var asMp4 = this.getRemuxEnabled();
+    var lang = this.getActiveLang();
 
     if (isLog) {
         var logBytes = (this._logSendSpec && this._logSendSpec.sizeBytes) || 0;
-        ui.text('SND_CLIP_HDR', 'Diagnostic Log · ' + recordings.formatBytes(logBytes));
+        ui.text('SND_CLIP_HDR', this._t('send.hdrLog', 'Diagnostic Log · {0}', recordings.formatBytes(logBytes)));
     } else if (clips.length > 1) {
         var totalBytes = 0;
         for (var k = 0; k < files.length; k++) totalBytes += files[k].vid.sizeBytes;
-        ui.text('SND_CLIP_HDR', clips.length + ' recordings · ' + recordings.formatBytes(totalBytes));
+        ui.text('SND_CLIP_HDR', this._t('send.hdrMulti', '{0} recordings · {1}', clips.length, recordings.formatBytes(totalBytes)));
     } else if (clips.length === 1 && files.length >= 1) {
-        ui.text('SND_CLIP_HDR', clips[0].displayTitle + ' · ' + recordings.formatBytes(files[0].vid.sizeBytes));
+        ui.text('SND_CLIP_HDR', this._clipTitle(clips[0]) + ' · ' + recordings.formatBytes(files[0].vid.sizeBytes));
     } else {
-        ui.text('SND_CLIP_HDR', 'Send Recording');
+        ui.text('SND_CLIP_HDR', this._rhmi('Send Recording'));
     }
 
     ui.visible('BTN_SND_FORMAT', !isLog);
     if (!isLog) {
         ui.cells('BTN_SND_FORMAT', 0, {
-            Text1stRow: 'Video Format',
-            Text2ndRow: asMp4 ? 'MP4 · Slower, plays on iPhone & Android' : 'Original (.ts) · Fast'
+            Text1stRow: this._rhmi('Video Format'),
+            Text2ndRow: asMp4
+                ? this._t('send.formatSubMp4', 'MP4 · Slower, plays on iPhone & Android')
+                : this._t('send.formatSubTs', 'Original (.ts) · Fast')
         });
         ui.enabled('BTN_SND_FORMAT', this.sendPhase !== 'preparing' && this.sendPhase !== 'sending');
     }
 
-    ui.text('SND_STATUS', this.sendMessage || 'Ready');
+    ui.text('SND_STATUS', this._resolveSendMessage());
 
     var busy = this.sendPhase === 'preparing' || this.sendPhase === 'sending';
     var otherAppBusy = !!(this.lsState && this.lsState.busy && !this._sendInFlight);
     ui.visible('BTN_SND_CANCEL', busy);
 
     if (otherAppBusy && this.sendPhase === 'idle') {
-        ui.text('SND_STATUS', 'Another transfer is in progress. Wait for it to finish and try again.');
+        ui.text('SND_STATUS', this._t('send.err.busy', 'Another transfer is in progress. Wait for it to finish and try again.'));
     }
 
     var peers = (this.lsState && Array.isArray(this.lsState.peers)) ? this.lsState.peers : [];
@@ -1485,7 +1841,7 @@ DashcamUIController.prototype.renderSendScreen = function () {
     }
 
     if (peers.length === 0) {
-        ui.text('SND_PEER_EMPTY', 'No devices found yet. Open LocalSend on your phone and tap Refresh.');
+        ui.text('SND_PEER_EMPTY', this._t('send.noPeers', 'No devices found yet. Open LocalSend on your phone and tap Refresh.'));
         ui.visible('SND_PEER_EMPTY', true);
     } else {
         ui.visible('SND_PEER_EMPTY', false);
@@ -1496,8 +1852,8 @@ DashcamUIController.prototype.renderSendScreen = function () {
         if (i < peers.length) {
             var peer = peers[i];
             ui.cells(slot, 0, {
-                Text1stRow: peer.alias || peer.ip || 'Device',
-                Text2ndRow: peerSubtitle(peer)
+                Text1stRow: peer.alias || peer.ip || this._t('common.device', 'Device'),
+                Text2ndRow: peerSubtitle(peer, lang)
             });
             ui.enabled(slot, !busy && !otherAppBusy);
             ui.visible(slot, true);
@@ -1533,11 +1889,11 @@ DashcamUIController.prototype.onRefreshPeers = function () {
         return this._connectLocalSend();
     }
     var self = this;
-    this.sendMessage = 'Searching for nearby devices...';
+    this._setSendStatus('send.searching', 'Searching for nearby devices...');
     this.renderSendScreen();
     return this.lsClient.refreshPeers().catch(function (err) {
         self.log.warn('LocalSend refreshPeers failed: ' + (err && err.message || err));
-        self.sendMessage = friendlySendError(err);
+        self._setSendError(err);
         self.renderSendScreen();
     });
 };
@@ -1545,7 +1901,7 @@ DashcamUIController.prototype.onRefreshPeers = function () {
 DashcamUIController.prototype.onPeerClick = function (peerIdx) {
     if (this.sendPhase === 'preparing' || this.sendPhase === 'sending') return Promise.resolve();
     if (this.lsState && this.lsState.busy) {
-        this.sendMessage = 'Another transfer is in progress. Wait for it to finish and try again.';
+        this._setSendStatus('send.err.busy', 'Another transfer is in progress. Wait for it to finish and try again.');
         this.renderSendScreen();
         return Promise.resolve();
     }
@@ -1564,8 +1920,8 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
         this._sendInFlight = true;
         this.sendPhase = 'sending';
         this.sendPercent = 0;
-        this.sendPeerAlias = peer.alias || peer.ip || 'device';
-        this.sendMessage = 'Waiting for ' + this.sendPeerAlias + ' to accept...';
+        this.sendPeerAlias = peer.alias || peer.ip || this._t('common.device', 'device');
+        this._setSendStatus('send.waitingSingle', 'Waiting for {0} to accept...', this.sendPeerAlias);
         this.renderSendScreen();
         this.log.info('Sending diagnostic log (' + (logSpec.sizeBytes || 0) + ' B) to ' + this.sendPeerAlias);
         return this.lsClient.sendFile(peer.id, logSpec.path, {
@@ -1578,7 +1934,7 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
             if (!self.sendOpen) return;
             self.log.warn('Diagnostic log send failed: ' + formatErrDetail(err));
             self.sendPhase = 'error';
-            self.sendMessage = friendlySendError(err);
+            self._setSendError(err);
             self.renderSendScreen();
         });
     }
@@ -1607,7 +1963,7 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
 
     this._cleanupStagingFiles();
     this.sendCancelRequested = false;
-    this.sendPeerAlias = peer.alias || peer.ip || 'device';
+    this.sendPeerAlias = peer.alias || peer.ip || this._t('common.device', 'device');
 
     // Default Original (.ts): send source Drive Recorder paths directly (zero copy, zero temp space!).
     // Original paths are NEVER added to _activeStagingPaths so cleanup can never unlink recordings.
@@ -1624,9 +1980,11 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
         this._sendInFlight = true;
         this.sendPhase = 'sending';
         this.sendPercent = 0;
-        this.sendMessage = directSpecs.length > 1
-            ? 'Waiting for ' + this.sendPeerAlias + ' to accept ' + directSpecs.length + ' videos...'
-            : 'Waiting for ' + this.sendPeerAlias + ' to accept...';
+        if (directSpecs.length > 1) {
+            this._setSendStatus('send.waitingMulti', 'Waiting for {0} to accept {1} videos...', this.sendPeerAlias, directSpecs.length);
+        } else {
+            this._setSendStatus('send.waitingSingle', 'Waiting for {0} to accept...', this.sendPeerAlias);
+        }
         this.renderSendScreen();
         this.log.info('Starting direct .ts send: mode=' + this.sendMode + ' files=' + totalFiles +
             ' bytes=' + totalInputBytes + ' peer=' + this.sendPeerAlias);
@@ -1646,7 +2004,11 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
                 self.log.warn('Send failed (phase=direct_ts): ' + formatErrDetail(err));
             }
             self.sendPhase = self.sendCancelRequested ? 'idle' : 'error';
-            self.sendMessage = self.sendCancelRequested ? 'Transfer cancelled.' : friendlySendError(err);
+            if (self.sendCancelRequested) {
+                self._setSendStatus('send.cancelled', 'Transfer cancelled.');
+            } else {
+                self._setSendError(err);
+            }
             self.renderSendScreen();
         });
     }
@@ -1659,7 +2021,7 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
     } catch (dirErr) {
         this.log.warn('mkdirpSync tmpDir failed (' + this.tmpDir + '): ' + formatErrDetail(dirErr));
         this.sendPhase = 'error';
-        this.sendMessage = friendlySendError(dirErr);
+        this._setSendError(dirErr);
         this.renderSendScreen();
         return Promise.resolve();
     }
@@ -1670,9 +2032,18 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
         this.log.warn('Insufficient tmp space for MP4 conversion: tmpDir=' + this.tmpDir +
             ' freeBytes=' + freeBytes + ' neededBytes=' + neededBytes + ' files=' + totalFiles);
         this.sendPhase = 'error';
-        this.sendMessage = totalFiles > 1
-            ? 'Not enough temporary space to convert all ' + totalFiles + ' videos to MP4 at once. Send fewer clips or switch Video Format to Original (.ts).'
-            : 'Not enough temporary space on the car to convert this video to MP4. Try switching Video Format to Original (.ts).';
+        if (totalFiles > 1) {
+            this._setSendStatus(
+                'send.err.spaceMulti',
+                'Not enough temporary space to convert all {0} videos to MP4 at once. Send fewer clips or switch Video Format to Original (.ts).',
+                totalFiles
+            );
+        } else {
+            this._setSendStatus(
+                'send.err.spaceSingle',
+                'Not enough temporary space on the car to convert this video to MP4. Try switching Video Format to Original (.ts).'
+            );
+        }
         this.renderSendScreen();
         return Promise.resolve();
     }
@@ -1683,9 +2054,11 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
 
     this.sendPhase = 'preparing';
     this.sendPercent = 0;
-    this.sendMessage = totalFiles > 1
-        ? 'Converting 1 of ' + totalFiles + ' to MP4... 0%'
-        : 'Converting to MP4... 0%';
+    if (totalFiles > 1) {
+        this._setSendStatus('send.convertingMulti', 'Converting {0} of {1} to MP4... {2}%', 1, totalFiles, 0);
+    } else {
+        this._setSendStatus('send.convertingSingle', 'Converting to MP4... {0}%', 0);
+    }
     this.renderSendScreen();
 
     var stagedSpecs = [];
@@ -1702,11 +2075,12 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
         self._activeStagingPaths.push(stagePath);
 
         var lastRenderedPct = -1;
-        var prefix = totalFiles > 1
-            ? 'Converting ' + (idx + 1) + ' of ' + totalFiles + ' to MP4... '
-            : 'Converting to MP4... ';
         self.sendPercent = 0;
-        self.sendMessage = prefix + '0%';
+        if (totalFiles > 1) {
+            self._setSendStatus('send.convertingMulti', 'Converting {0} of {1} to MP4... {2}%', idx + 1, totalFiles, 0);
+        } else {
+            self._setSendStatus('send.convertingSingle', 'Converting to MP4... {0}%', 0);
+        }
         if (self.sendOpen) self.renderSendScreen();
 
         var t0 = Date.now();
@@ -1717,7 +2091,11 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
                 if (pct !== lastRenderedPct && (pct === 100 || pct - lastRenderedPct >= 5 || lastRenderedPct < 0)) {
                     lastRenderedPct = pct;
                     self.sendPercent = pct;
-                    self.sendMessage = prefix + pct + '%';
+                    if (totalFiles > 1) {
+                        self._setSendStatus('send.convertingMulti', 'Converting {0} of {1} to MP4... {2}%', idx + 1, totalFiles, pct);
+                    } else {
+                        self._setSendStatus('send.convertingSingle', 'Converting to MP4... {0}%', pct);
+                    }
                     if (self.sendOpen) self.renderSendScreen();
                 }
             }
@@ -1740,9 +2118,11 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
         self._sendInFlight = true;
         self.sendPhase = 'sending';
         self.sendPercent = 0;
-        self.sendMessage = stagedSpecs.length > 1
-            ? 'Waiting for ' + self.sendPeerAlias + ' to accept ' + stagedSpecs.length + ' videos...'
-            : 'Waiting for ' + self.sendPeerAlias + ' to accept...';
+        if (stagedSpecs.length > 1) {
+            self._setSendStatus('send.waitingMulti', 'Waiting for {0} to accept {1} videos...', self.sendPeerAlias, stagedSpecs.length);
+        } else {
+            self._setSendStatus('send.waitingSingle', 'Waiting for {0} to accept...', self.sendPeerAlias);
+        }
         self.renderSendScreen();
 
         if (stagedSpecs.length === 1) {
@@ -1762,7 +2142,11 @@ DashcamUIController.prototype.onPeerClick = function (peerIdx) {
             self.log.warn('Send failed (phase=' + currentPhase + ', tmpDir=' + self.tmpDir + '): ' + formatErrDetail(err));
         }
         self.sendPhase = self.sendCancelRequested ? 'idle' : 'error';
-        self.sendMessage = self.sendCancelRequested ? 'Transfer cancelled.' : friendlySendError(err);
+        if (self.sendCancelRequested) {
+            self._setSendStatus('send.cancelled', 'Transfer cancelled.');
+        } else {
+            self._setSendError(err);
+        }
         self.renderSendScreen();
     });
 };
@@ -1772,7 +2156,7 @@ DashcamUIController.prototype._finishLocalCancel = function () {
     this._cleanupStagingFiles();
     this.sendPhase = 'idle';
     this.sendPercent = 0;
-    this.sendMessage = 'Transfer cancelled.';
+    this._setSendStatus('send.cancelled', 'Transfer cancelled.');
     if (this.sendOpen) this.renderSendScreen();
 };
 
@@ -1780,12 +2164,12 @@ DashcamUIController.prototype.onCancelSend = function () {
     var self = this;
     this.sendCancelRequested = true;
     if (this.sendPhase === 'preparing') {
-        this.sendMessage = 'Cancelling...';
+        this._setSendStatus('send.cancelling', 'Cancelling...');
         this.renderSendScreen();
         return Promise.resolve();
     }
     if (this.sendPhase === 'sending') {
-        this.sendMessage = 'Cancelling...';
+        this._setSendStatus('send.cancelling', 'Cancelling...');
         this.renderSendScreen();
         if (!this.lsClient || typeof this.lsClient.cancelTransfer !== 'function') {
             this._finishLocalCancel();
@@ -1812,23 +2196,32 @@ DashcamUIController.prototype.openSendDonePopup = function () {
     for (var i = 0; i < clips.length; i++) {
         if (clips[i] && clips[i].canDelete) deletable.push(clips[i]);
     }
-    var peer = this._lastSentPeerAlias || 'your device';
+    var peer = this._lastSentPeerAlias || this._t('common.yourDevice', 'your device');
     var totalStock = (this.scan && this.scan.stockCount) || 0;
     var allStockSent = deletable.length > 1 && deletable.length >= totalStock;
 
     if (clips.length > 1) {
-        this.ui.text('DONE_POP_TITLE', clips.length + ' Videos Sent');
-        var body = (allStockSent ? 'Sent all ' + clips.length + ' recordings' : 'Sent ' + clips.length + ' recordings') + ' to ' + peer + '.';
+        this.ui.text('DONE_POP_TITLE', this._t('done.titleMulti', '{0} Videos Sent', clips.length));
+        var body = allStockSent
+            ? this._t('done.bodyAll', 'Sent all {0} recordings to {1}.', clips.length, peer)
+            : this._t('done.bodyMulti', 'Sent {0} recordings to {1}.', clips.length, peer);
         if (deletable.length > 0) {
-            body += '\nDelete ' + (allStockSent ? 'all ' + deletable.length + ' recordings' : 'these ' + deletable.length + ' recordings') + ' from the car?';
+            body += '\n' + (allStockSent
+                ? this._t('done.askDeleteAll', 'Delete all {0} recordings from the car?', deletable.length)
+                : this._t('done.askDeleteMulti', 'Delete these {0} recordings from the car?', deletable.length));
         }
         this.ui.text('DONE_POP_BODY', body);
-        this.ui.text('BTN_DONE_DELETE', allStockSent ? 'Delete All (' + deletable.length + ')' : 'Delete Sent (' + deletable.length + ')');
+        this.ui.text('BTN_DONE_DELETE', allStockSent
+            ? this._t('done.btnDeleteAll', 'Delete All ({0})', deletable.length)
+            : this._t('done.btnDeleteSent', 'Delete Sent ({0})', deletable.length));
     } else {
-        this.ui.text('DONE_POP_TITLE', 'Video Sent');
-        this.ui.text('DONE_POP_BODY', 'Sent to ' + peer + '.' +
-            (deletable.length > 0 ? '\nDelete this recording from the car?' : ''));
-        this.ui.text('BTN_DONE_DELETE', 'Delete from Car');
+        this.ui.text('DONE_POP_TITLE', this._rhmi('Video Sent'));
+        var singleBody = this._t('send.sentSingle', 'Sent to {0}.', peer);
+        if (deletable.length > 0) {
+            singleBody += '\n' + this._t('done.askDeleteSingle', 'Delete this recording from the car?');
+        }
+        this.ui.text('DONE_POP_BODY', singleBody);
+        this.ui.text('BTN_DONE_DELETE', this._rhmi('Delete from Car'));
     }
     this.ui.visible('BTN_DONE_DELETE', deletable.length > 0);
     return this.ui.open('SEND_DONE_POPUP');
@@ -1849,8 +2242,14 @@ DashcamUIController.prototype.onDeleteAfterSend = function () {
         if (res.failed > 0) {
             return self.ui.open('MAIN').then(function () {
                 return self.showStatusPopup(
-                    'Delete Incomplete',
-                    'Deleted ' + res.deleted + ', failed ' + res.failed + '.\n' + res.firstError
+                    self._t('delete.incompleteTitle', 'Delete Incomplete'),
+                    self._t(
+                        'delete.incompleteBody',
+                        'Deleted {0}, failed {1}.\n{2}',
+                        res.deleted,
+                        res.failed,
+                        localizeDeleteError(res.firstErrorCode, res.firstError, self.getActiveLang())
+                    )
                 );
             });
         }
@@ -1864,8 +2263,11 @@ DashcamUIController.prototype.promptDeleteCurrent = function (origin) {
     var rec = this.getSelectedClip();
     if (!rec || !rec.canDelete) return Promise.resolve();
     this._deleteOrigin = origin || 'detail';
-    this.ui.text('DEL_POP_TITLE', 'Delete Recording?');
-    this.ui.text('DEL_POP_BODY', rec.displayTitle + '\n' + rec.kindLabel + ' · ' + recordings.formatBytes(rec.totalBytes));
+    var kindFull = rec.kind === 'Crash'
+        ? this._t('kind.crashFull', 'Automatic Crash')
+        : this._t('kind.eventFull', 'Manual Event');
+    this.ui.text('DEL_POP_TITLE', this._rhmi('Delete Recording?'));
+    this.ui.text('DEL_POP_BODY', this._clipTitle(rec) + '\n' + kindFull + ' · ' + recordings.formatBytes(rec.totalBytes));
     return this.ui.open('DELETE_POPUP');
 };
 
@@ -1880,7 +2282,10 @@ DashcamUIController.prototype.confirmDeleteCurrent = function () {
         var res = recordings.deleteRecording(rec, self.scanOpts);
         if (!res.ok) {
             self.log.warn('deleteRecording failed (' + (res.code || 'ERR') + '): ' + (res.message || ''));
-            return self.showStatusPopup('Could Not Delete', res.message || 'Unable to delete recording.');
+            return self.showStatusPopup(
+                self._t('delete.failedTitle', 'Could Not Delete'),
+                localizeDeleteError(res.code, res.message, self.getActiveLang())
+            );
         }
         self.refreshRecordings();
         if (origin === 'done') {
@@ -1893,13 +2298,15 @@ DashcamUIController.prototype.confirmDeleteCurrent = function () {
 DashcamUIController.prototype.promptDeleteAll = function () {
     var sc = this.scan;
     if (!sc || sc.stockCount === 0) {
-        return this.showStatusPopup('No Recordings', 'There are no Drive Recorder videos to delete.');
+        return this.showStatusPopup(
+            this._t('delete.noRecTitle', 'No Recordings'),
+            this._t('delete.noRecBody', 'There are no Drive Recorder videos to delete.')
+        );
     }
-    this.ui.text('DELALL_POP_TITLE', 'Delete All Recordings?');
-    this.ui.text('DELALL_POP_BODY',
-        'Delete all ' + sc.stockCount + ' Drive Recorder ' +
-        (sc.stockCount === 1 ? 'video' : 'videos') +
-        ' (' + recordings.formatBytes(sc.stockBytes) + ')?');
+    this.ui.text('DELALL_POP_TITLE', this._rhmi('Delete All Recordings?'));
+    this.ui.text('DELALL_POP_BODY', sc.stockCount === 1
+        ? this._t('delete.allBodySingle', 'Delete all {0} Drive Recorder video ({1})?', sc.stockCount, recordings.formatBytes(sc.stockBytes))
+        : this._t('delete.allBodyMulti', 'Delete all {0} Drive Recorder videos ({1})?', sc.stockCount, recordings.formatBytes(sc.stockBytes)));
     return this.ui.open('DELETE_ALL_POPUP');
 };
 
@@ -1912,13 +2319,21 @@ DashcamUIController.prototype.confirmDeleteAll = function () {
         self.renderSettings();
         if (res.failed > 0) {
             return self.showStatusPopup(
-                'Delete Incomplete',
-                'Deleted ' + res.deleted + ', failed ' + res.failed + '.\n' + res.firstError
+                self._t('delete.incompleteTitle', 'Delete Incomplete'),
+                self._t(
+                    'delete.incompleteBody',
+                    'Deleted {0}, failed {1}.\n{2}',
+                    res.deleted,
+                    res.failed,
+                    localizeDeleteError(res.firstErrorCode, res.firstError, self.getActiveLang())
+                )
             );
         }
         return self.showStatusPopup(
-            'Recordings Deleted',
-            'Removed ' + res.deleted + ' ' + (res.deleted === 1 ? 'recording' : 'recordings') + '.'
+            self._t('delete.deletedTitle', 'Recordings Deleted'),
+            res.deleted === 1
+                ? self._t('delete.removedSingle', 'Removed {0} recording.', res.deleted)
+                : self._t('delete.removedMulti', 'Removed {0} recordings.', res.deleted)
         );
     });
 };
@@ -1957,10 +2372,15 @@ DashcamUIController.prototype.onSendDiagnosticLog = function () {
     var appTail = this._readAppLogTail(48 * 1024);
     var stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 
+    var detLang = this.getDetectedLanguage();
+    var langSummary = this.getLanguageSetting() + ' -> ' + this.getActiveLang() +
+        (detLang && detLang.source ? (' (' + detLang.source + ':' + detLang.enumName + ')') : '');
+
     var report = [
         '=== Dashcam Sender Diagnostic Log ===',
         'Timestamp: ' + new Date().toISOString(),
         'App Version: ' + this.version,
+        'Language: ' + langSummary,
         'LocalSend Service Version: ' + (this.lsVersion || 'not probed yet'),
         'Video Format: ' + (this.getRemuxEnabled() ? 'MP4' : 'Original (.ts)'),
         'Verbose Logging: ' + (this.getDebugLogEnabled() ? 'on' : 'off'),
@@ -1982,27 +2402,41 @@ DashcamUIController.prototype.onSendDiagnosticLog = function () {
         return this.openSendForLog(tmpPath, 'dashcam_sender_log_' + stamp + '.txt', Buffer.byteLength(report, 'utf8'));
     } catch (err) {
         this.log.warn('onSendDiagnosticLog failed: ' + formatErrDetail(err));
-        return this.showStatusPopup('Log Unavailable', 'Could not prepare the diagnostic log right now.');
+        return this.showStatusPopup(
+            this._t('settings.logErrTitle', 'Log Unavailable'),
+            this._t('settings.logErrBody', 'Could not prepare the diagnostic log right now.')
+        );
     }
 };
 
 DashcamUIController.prototype.renderSettings = function () {
     var ui = this.ui;
     var sc = this.scan || { stockCount: 0, stockMax: 10, stockBytes: 0, keptAvailable: false, keptCount: 0 };
+    var langMode = this.getLanguageSetting();
+    var langValueText = langMode === 'en'
+        ? this._t('settings.langEn', 'English')
+        : (langMode === 'zh-CN'
+            ? this._t('settings.langZhCN', '简体中文')
+            : this._t('settings.langAuto', 'Auto (iDrive)'));
+
+    ui.cells('SET_LANGUAGE', 0, {
+        Text1stRow: this._rhmi('Language'),
+        Text2ndRow: langValueText
+    });
 
     ui.cells('SET_REMUX', 0, {
-        Text1stRow: 'Convert to MP4',
+        Text1stRow: this._rhmi('Convert to MP4'),
         Text2ndRow: this.getRemuxEnabled()
-            ? 'On · Slower on iDrive, plays in iPhone Photos'
-            : 'Off · Sends original .ts (fast)'
+            ? this._t('settings.remuxOn', 'On · Slower on iDrive, plays in iPhone Photos')
+            : this._t('settings.remuxOff', 'Off · Sends original .ts (fast)')
     });
 
     if (sc.keptAvailable) {
         ui.cells('SET_SOURCE', 0, {
-            Text1stRow: 'Recording Source',
+            Text1stRow: this._rhmi('Recording Source'),
             Text2ndRow: this.getIncludeKept()
-                ? 'Drive Recorder + Archive (' + (sc.stockCount + sc.keptCount) + ')'
-                : 'Drive Recorder Only (' + sc.stockCount + ' / ' + sc.stockMax + ')'
+                ? this._t('settings.sourceBoth', 'Drive Recorder + Archive ({0})', sc.stockCount + sc.keptCount)
+                : this._t('settings.sourceStock', 'Drive Recorder Only ({0} / {1})', sc.stockCount, sc.stockMax)
         });
         ui.visible('SET_SOURCE', true);
     } else {
@@ -2010,42 +2444,45 @@ DashcamUIController.prototype.renderSettings = function () {
     }
 
     ui.cells('SET_STORAGE', 0, {
-        Text1stRow: 'Drive Recorder Storage',
-        Text2ndRow: sc.stockCount + ' / ' + sc.stockMax + ' recordings · ' + recordings.formatBytes(sc.stockBytes)
+        Text1stRow: this._t('settings.storageTitle', 'Drive Recorder Storage'),
+        Text2ndRow: this._t('main.counter', '{0} / {1} recordings · {2}', sc.stockCount, sc.stockMax, recordings.formatBytes(sc.stockBytes))
     });
 
     ui.cells('SET_DELETE_ALL', 0, {
-        Text1stRow: 'Delete All Recordings',
-        Text2ndRow: sc.stockCount > 0 ? 'Clear all ' + sc.stockCount + ' Drive Recorder videos' : 'No recordings saved'
+        Text1stRow: this._rhmi('Delete All Recordings'),
+        Text2ndRow: sc.stockCount > 0
+            ? this._t('settings.deleteAllSub', 'Clear all {0} Drive Recorder videos', sc.stockCount)
+            : this._t('settings.deleteAllEmpty', 'No recordings saved')
     });
     ui.enabled('SET_DELETE_ALL', sc.stockCount > 0);
 
     ui.cells('SET_DEBUG_LOG', 0, {
-        Text1stRow: 'Diagnostic Logging',
+        Text1stRow: this._rhmi('Diagnostic Logging'),
         Text2ndRow: this.getDebugLogEnabled()
-            ? 'On · Detailed activity saved for troubleshooting'
-            : 'Off · Basic errors only'
+            ? this._t('settings.debugOn', 'On · Detailed activity saved for troubleshooting')
+            : this._t('settings.debugOff', 'Off · Basic errors only')
     });
 
     ui.cells('SET_SEND_LOG', 0, {
-        Text1stRow: 'Send Diagnostic Log',
-        Text2ndRow: 'Send troubleshooting log to your phone'
+        Text1stRow: this._rhmi('Send Diagnostic Log'),
+        Text2ndRow: this._t('settings.sendLogSub', 'Send troubleshooting log to your phone')
     });
 
     ui.cells('SET_ABOUT', 0, {
-        Text1stRow: 'About',
-        Text2ndRow: 'Dashcam Sender v' + this.version
+        Text1stRow: this._rhmi('About'),
+        Text2ndRow: this._t('settings.aboutSub', 'Dashcam Sender v{0}', this.version)
     });
 };
 
 DashcamUIController.prototype.renderAbout = function () {
+    this._aboutRendered = true;
     var sc = this.scan || { stockCount: 0, stockMax: 10, stockBytes: 0 };
-    var body = [
-        'Dashcam Sender v' + this.version,
+    var fallbackBody = [
+        'Dashcam Sender v{0}',
         '',
         'Browse, play, convert to MP4, send wirelessly to your phone, and manage BMW Drive Recorder videos.',
         '',
-        'Drive Recorder capacity: up to ' + sc.stockMax + ' recordings (' + sc.stockCount + ' currently saved).',
+        'Drive Recorder capacity: up to {1} recordings ({2} currently saved).',
         '',
         'Wireless transfers require MGU LocalSend Service from MGU Store.',
         '',
@@ -2054,11 +2491,11 @@ DashcamUIController.prototype.renderAbout = function () {
         '- MGU LocalSend Client: MIT License',
         '- idrive7-apps kit: MIT License'
     ].join('\n');
-    this.ui.text('ABT_BODY', body);
+    this.ui.text('ABT_BODY', this._t('about.body', fallbackBody, this.version, sc.stockMax, sc.stockCount));
 };
 
 DashcamUIController.prototype.showStatusPopup = function (title, body) {
-    this.ui.text('ST_POP_TITLE', title || 'Notice');
+    this.ui.text('ST_POP_TITLE', title || this._t('common.notice', 'Notice'));
     this.ui.text('ST_POP_BODY', body || '');
     return this.ui.open('STATUS_POPUP');
 };
